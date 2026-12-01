@@ -1,0 +1,82 @@
+import { z } from 'zod';
+
+const envSchema = z.object({
+  NODE_ENV: z
+    .enum(['development', 'test', 'production'])
+    .default('development'),
+  APP_NAME: z.string().default('LinguaFlow AI'),
+
+  API_PORT: z.coerce.number().int().positive().default(3000),
+  API_URL: z.string().url().default('http://localhost:3000'),
+  WEB_URL: z.string().url().default('http://localhost:5173'),
+  CORS_ORIGIN: z.string().default('http://localhost:5173'),
+
+  DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
+
+  REDIS_HOST: z.string().default('localhost'),
+  REDIS_PORT: z.coerce.number().int().positive().default(6379),
+  REDIS_PASSWORD: z.string().optional(),
+  REDIS_URL: z.string().optional(),
+
+  JWT_ACCESS_SECRET: z
+    .string()
+    .min(16, 'JWT_ACCESS_SECRET must be at least 16 characters'),
+  JWT_REFRESH_SECRET: z
+    .string()
+    .min(16, 'JWT_REFRESH_SECRET must be at least 16 characters'),
+  JWT_ACCESS_EXPIRES_IN: z.string().default('15m'),
+  JWT_REFRESH_EXPIRES_IN: z.string().default('7d'),
+  JWT_EXTENSION_EXPIRES_IN: z.string().default('30d'),
+
+  // Google Sign-In (Google Identity Services ID token). Leave empty to disable.
+  GOOGLE_CLIENT_ID: z.string().optional(),
+
+  // AI provider (any OpenAI-compatible backend). OPENAI_* kept for compat.
+  AI_PROVIDER: z
+    .enum(['openai', 'groq', 'openrouter', 'ollama', 'localai', 'custom'])
+    .default('openai'),
+  AI_API_KEY: z.string().optional(),
+  AI_BASE_URL: z.string().optional(),
+  AI_TRANSCRIPTION_MODEL: z.string().optional(),
+  AI_TRANSLATION_MODEL: z.string().optional(),
+  AI_TTS_MODEL: z.string().optional(),
+  AI_TTS_VOICE: z.string().optional(),
+  AI_REALTIME_TRANSCRIPTION_MODEL: z.string().optional(),
+
+  OPENAI_API_KEY: z.string().optional(),
+  OPENAI_TRANSCRIPTION_MODEL: z.string().optional(),
+  OPENAI_REALTIME_TRANSCRIPTION_MODEL: z.string().optional(),
+  OPENAI_TTS_MODEL: z.string().optional(),
+  OPENAI_TRANSLATION_MODEL: z.string().optional(),
+
+  MAX_VIDEO_SIZE_MB: z.coerce.number().int().positive().default(500),
+  MAX_AUDIO_SIZE_MB: z.coerce.number().int().positive().default(100),
+  UPLOAD_DIR: z.string().default('./uploads'),
+
+  // Storage: local disk or any S3-compatible object store (R2, MinIO, B2, S3).
+  STORAGE_DRIVER: z.enum(['local', 's3']).default('local'),
+  S3_ENDPOINT: z.string().optional(),
+  S3_REGION: z.string().default('us-east-1'),
+  S3_BUCKET: z.string().default('linguaflow'),
+  S3_ACCESS_KEY: z.string().optional(),
+  S3_SECRET_KEY: z.string().optional(),
+  S3_FORCE_PATH_STYLE: z
+    .string()
+    .optional()
+    .transform((value) => value === 'true'),
+});
+
+export type Env = z.infer<typeof envSchema>;
+
+export function validateEnv(config: Record<string, unknown>): Env {
+  const parsed = envSchema.safeParse(config);
+
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .map((issue) => `  - ${issue.path.join('.')}: ${issue.message}`)
+      .join('\n');
+    throw new Error(`Invalid environment variables:\n${issues}`);
+  }
+
+  return parsed.data;
+}

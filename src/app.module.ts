@@ -1,0 +1,61 @@
+import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { APP_GUARD } from '@nestjs/core';
+import { ThrottlerModule } from '@nestjs/throttler';
+
+import configuration from './config/configuration.js';
+import { validateEnv } from './config/env.validation.js';
+import { DatabaseModule } from './database/database.module.js';
+import { GlobalJwtGuard } from './common/guards/global-jwt.guard.js';
+
+import { AuthModule } from './modules/auth/auth.module.js';
+import { UsersModule } from './modules/users/users.module.js';
+import { HealthModule } from './modules/health/health.module.js';
+import { StorageModule } from './modules/storage/storage.module.js';
+import { VideosModule } from './modules/videos/videos.module.js';
+import { MeetingsModule } from './modules/meetings/meetings.module.js';
+import { MediaModule } from './modules/media/media.module.js';
+import { TranscriptionModule } from './modules/transcription/transcription.module.js';
+import { TranslationModule } from './modules/translation/translation.module.js';
+import { TextToSpeechModule } from './modules/text-to-speech/text-to-speech.module.js';
+import { SummariesModule } from './modules/summaries/summaries.module.js';
+import { UsageModule } from './modules/usage/usage.module.js';
+
+import { AiModule } from './providers/ai/ai.module.js';
+import { QueueModule } from './queue/queue.module.js';
+import { RealtimeModule } from './realtime/realtime.module.js';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({
+      isGlobal: true,
+      cache: true,
+      load: [configuration],
+      validate: validateEnv,
+    }),
+    ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }]),
+    DatabaseModule,
+    StorageModule,
+    AiModule,
+    RealtimeModule,
+    QueueModule,
+    AuthModule,
+    UsersModule,
+    HealthModule,
+    VideosModule,
+    MeetingsModule,
+    MediaModule,
+    TranscriptionModule,
+    TranslationModule,
+    TextToSpeechModule,
+    SummariesModule,
+    UsageModule,
+  ],
+  providers: [
+    {
+      provide: APP_GUARD,
+      useClass: GlobalJwtGuard,
+    },
+  ],
+})
+export class AppModule {}

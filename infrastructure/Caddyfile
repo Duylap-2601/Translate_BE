@@ -1,0 +1,14 @@
+{$DOMAIN} {
+	encode zstd gzip
+
+	# Uploads can be large; give the API time.
+	reverse_proxy api:3000 {
+		transport http {
+			read_timeout 10m
+			write_timeout 10m
+		}
+	}
+
+	# WebSocket upgrade for Socket.IO at /realtime/socket.io
+	# (reverse_proxy handles the upgrade automatically).
+}
