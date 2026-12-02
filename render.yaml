@@ -4,7 +4,7 @@ services:
     runtime: docker
     plan: free
     region: singapore
-    branch: feat/streaming-deepgram-groq
+    branch: main
     healthCheckPath: /api/v1/health
     envVars:
       - key: NODE_ENV

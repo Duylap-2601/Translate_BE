@@ -97,6 +97,10 @@
       "bcrypt",
       "esbuild",
       "prisma"
+    ],
+    "ignoredBuiltDependencies": [
+      "@scarf/scarf",
+      "msgpackr-extract"
     ]
   }
 }
