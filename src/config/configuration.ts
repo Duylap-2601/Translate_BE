@@ -38,9 +38,15 @@ export interface AppConfig {
     baseUrl?: string;
     transcriptionModel: string;
     translationModel: string;
+    textApiKey?: string;
+    textBaseUrl?: string;
     ttsModel: string;
     ttsVoice: string;
     realtimeTranscriptionModel?: string;
+  };
+  deepgram: {
+    apiKey?: string;
+    model: string;
   };
   storage: {
     driver: 'local' | 's3';
@@ -75,7 +81,7 @@ export default (): AppConfig => {
     env,
     app: {
       name: env.APP_NAME,
-      port: env.API_PORT,
+      port: env.PORT ?? env.API_PORT,
       apiUrl: env.API_URL,
       webUrl: env.WEB_URL,
       corsOrigins: env.CORS_ORIGIN.split(',').map((origin) => origin.trim()),
@@ -112,12 +118,18 @@ export default (): AppConfig => {
         env.AI_TRANSLATION_MODEL ||
         env.OPENAI_TRANSLATION_MODEL ||
         defaults.translationModel,
+      textApiKey: env.AI_TEXT_API_KEY || undefined,
+      textBaseUrl: env.AI_TEXT_BASE_URL || undefined,
       ttsModel: env.AI_TTS_MODEL || env.OPENAI_TTS_MODEL || defaults.ttsModel,
       ttsVoice: env.AI_TTS_VOICE || defaults.ttsVoice,
       realtimeTranscriptionModel:
         env.AI_REALTIME_TRANSCRIPTION_MODEL ||
         env.OPENAI_REALTIME_TRANSCRIPTION_MODEL ||
         undefined,
+    },
+    deepgram: {
+      apiKey: env.DEEPGRAM_API_KEY || undefined,
+      model: env.DEEPGRAM_MODEL || 'nova-3',
     },
     storage: {
       driver: env.STORAGE_DRIVER ?? 'local',

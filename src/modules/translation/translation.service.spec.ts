@@ -79,4 +79,54 @@ describe('TranslationService', () => {
       service.translateSegments([{ sourceText: 'Hi' }], 'vi'),
     ).rejects.toThrow(/translation model/i);
   });
+
+  it('uses the direct single-line fast path when translating 1 segment', async () => {
+    const complete = vi.fn().mockResolvedValue('Xin chào các bạn');
+    const ai = { complete } as unknown as AiProvider;
+    const service = new TranslationService(ai, makeConfig());
+
+    const result = await service.translateSegments(
+      [{ sourceText: 'Hello everyone' }],
+      'vi',
+      'en',
+    );
+
+    expect(result).toEqual([
+      { sourceText: 'Hello everyone', translatedText: 'Xin chào các bạn' },
+    ]);
+    expect(complete).toHaveBeenCalledWith(
+      expect.any(Array),
+      'test-model',
+      expect.objectContaining({ temperature: 0.1, reasoningEffort: 'low' }),
+    );
+  });
+
+  it('streams incremental translation updates via translateLineStream', async () => {
+    const completeStream = vi.fn(
+      async (
+        _msgs: unknown,
+        _model: string,
+        _opts: unknown,
+        onDelta: (text: string) => void,
+      ) => {
+        onDelta('Xin');
+        await new Promise((r) => setTimeout(r, 70));
+        onDelta('Xin chào');
+        return 'Xin chào';
+      },
+    );
+    const ai = { complete: vi.fn(), completeStream } as unknown as AiProvider;
+    const service = new TranslationService(ai, makeConfig());
+
+    const partials: string[] = [];
+    const result = await service.translateLineStream(
+      'Hello',
+      'vi',
+      'en',
+      (text) => partials.push(text),
+    );
+
+    expect(result).toBe('Xin chào');
+    expect(partials).toEqual(['Xin', 'Xin chào']);
+  });
 });

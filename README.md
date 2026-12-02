@@ -214,25 +214,21 @@ pnpm storage:check:dev
 It does a save → read → compare → delete roundtrip and prints a hint if an
 S3/R2 setting is wrong.
 
-## Deploy (single VM, ~$0)
+## Deploy (Oracle Cloud Always Free + Neon + Docker Redis)
 
-Designed for one small VM (e.g. Oracle Cloud Always Free) with Docker:
+Configured for a single VM (e.g. Oracle Cloud Always Free Ampere A1) using external
+PostgreSQL (**Neon** via `DATABASE_URL`) + local Docker **Redis** + **API** +
+**Worker** + **Caddy** (automatic HTTPS for `DOMAIN`):
 
 ```powershell
-# fill production values in .env (DOMAIN, POSTGRES_PASSWORD, REDIS_PASSWORD,
-# JWT secrets, AI_PROVIDER, AI_API_KEY, CORS_ORIGIN)
+# Fill production values in .env (DOMAIN, API_URL, WEB_URL, CORS_ORIGIN,
+# DATABASE_URL [Neon Direct URL], REDIS_PASSWORD, JWT secrets, AI/DEEPGRAM keys)
 docker compose -f compose.prod.yaml --env-file .env up -d --build
 ```
 
-This runs Postgres + Redis + API + Worker + Caddy (automatic HTTPS for
-`DOMAIN`). Run migrations once:
-
-```powershell
-docker compose -f compose.prod.yaml exec api node node_modules/prisma/build/index.js migrate deploy
-```
-
-Frontend can be hosted separately (Cloudflare Pages / Vercel), pointing
-`CORS_ORIGIN` at its URL.
+`api` automatically runs `prisma migrate deploy` on startup. Full step-by-step
+Oracle VM setup (firewall ports 80/443, Neon, Cloudflare Pages/Vercel, extension)
+is in [../DEPLOY_ORACLE.md](../DEPLOY_ORACLE.md).
 
 ## Google Sign-In
 

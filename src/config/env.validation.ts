@@ -7,6 +7,7 @@ const envSchema = z.object({
   APP_NAME: z.string().default('LinguaFlow AI'),
 
   API_PORT: z.coerce.number().int().positive().default(3000),
+  PORT: z.coerce.number().int().positive().optional(),
   API_URL: z.string().url().default('http://localhost:3000'),
   WEB_URL: z.string().url().default('http://localhost:5173'),
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
@@ -39,9 +40,15 @@ const envSchema = z.object({
   AI_BASE_URL: z.string().optional(),
   AI_TRANSCRIPTION_MODEL: z.string().optional(),
   AI_TRANSLATION_MODEL: z.string().optional(),
+  AI_TEXT_API_KEY: z.string().optional(),
+  AI_TEXT_BASE_URL: z.string().optional(),
   AI_TTS_MODEL: z.string().optional(),
   AI_TTS_VOICE: z.string().optional(),
   AI_REALTIME_TRANSCRIPTION_MODEL: z.string().optional(),
+
+  // Streaming STT (Deepgram live WebSocket). Leave empty to keep chunked Whisper fallback.
+  DEEPGRAM_API_KEY: z.string().optional(),
+  DEEPGRAM_MODEL: z.string().default('nova-3'),
 
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_TRANSCRIPTION_MODEL: z.string().optional(),
