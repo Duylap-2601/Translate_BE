@@ -20,6 +20,11 @@ import {
 import { UsageService } from '../../modules/usage/usage.service.js';
 import type { JwtPayload } from '../../modules/auth/auth.service.js';
 import { ChunkLimiter } from '../chunk-limiter.js';
+import {
+  DeepgramStreamService,
+  type DeepgramStreamSession,
+} from '../deepgram-stream.service.js';
+import { splitIntoSubtitleSegments } from '../segment-splitter.js';
 
 interface AuthenticatedSocket extends Socket {
   data: {
@@ -36,6 +41,32 @@ interface AudioChunkPayload {
   endMs?: number;
 }
 
+interface StreamStartPayload {
+  meetingId: string;
+  baseOffsetMs?: number;
+}
+
+interface PcmChunkPayload {
+  meetingId: string;
+  pcm: ArrayBuffer | Uint8Array | Buffer;
+}
+
+interface SpeculativeState {
+  utteranceId: string;
+  lastWords: number;
+  lastDispatchedAt: number;
+  inFlight: boolean;
+}
+
+interface ActiveStreamEntry {
+  meetingId: string;
+  userId: string;
+  session: DeepgramStreamSession;
+  translateChain: Promise<void>;
+  finalizedUtterances: Set<string>;
+  speculative: SpeculativeState;
+}
+
 const MAX_CHUNK_BYTES = 10 * 1024 * 1024;
 
 @WebSocketGateway({
@@ -49,7 +80,8 @@ export class RealtimeGateway
   private readonly logger = new Logger(RealtimeGateway.name);
   // Cap concurrent chunk processing so a slow provider does not serialize every
   // chunk; cap the backlog so memory cannot grow without bound.
-  private readonly limiter = new ChunkLimiter(3, 6);
+  private readonly limiter = new ChunkLimiter(4, 8);
+  private readonly activeStreams = new Map<string, ActiveStreamEntry>();
 
   @WebSocketServer()
   server!: Server;
@@ -62,6 +94,7 @@ export class RealtimeGateway
     private readonly translation: TranslationService,
     @Inject(STORAGE_SERVICE) private readonly storage: StorageService,
     private readonly usage: UsageService,
+    private readonly deepgram: DeepgramStreamService,
   ) {}
 
   private room(prefix: 'meeting' | 'video', id: string): string {
@@ -93,6 +126,7 @@ export class RealtimeGateway
   }
 
   handleDisconnect(client: AuthenticatedSocket): void {
+    void this.closeClientStream(client.id);
     if (client.data.meetingId) {
       void client.leave(this.room('meeting', client.data.meetingId));
     }
@@ -139,8 +173,255 @@ export class RealtimeGateway
     client: AuthenticatedSocket,
     payload: { meetingId: string },
   ): void {
+    void this.closeClientStream(client.id);
     void client.leave(this.room('meeting', payload.meetingId));
     client.data.meetingId = undefined;
+  }
+
+  /**
+   * Start a low-latency Deepgram live WebSocket STT stream for a meeting.
+   * Clients stream 16kHz mono linear16 PCM via `meeting:pcm-chunk`.
+   */
+  @SubscribeMessage('meeting:stream-start')
+  async handleStreamStart(
+    client: AuthenticatedSocket,
+    payload: StreamStartPayload,
+  ): Promise<void> {
+    const userId = client.data.userId;
+    if (!userId) return;
+
+    const meeting = await this.prisma.meeting.findFirst({
+      where: { id: payload.meetingId, userId },
+    });
+    if (!meeting) {
+      client.emit('meeting:error', { message: 'Meeting not found' });
+      return;
+    }
+
+    if (!this.deepgram.isConfigured()) {
+      client.emit('meeting:stream-unavailable', {
+        meetingId: payload.meetingId,
+        reason: 'DEEPGRAM_API_KEY is not configured',
+      });
+      return;
+    }
+
+    await this.closeClientStream(client.id);
+
+    const room = this.room('meeting', payload.meetingId);
+    const entry: ActiveStreamEntry = {
+      meetingId: payload.meetingId,
+      userId,
+      translateChain: Promise.resolve(),
+      session: null as unknown as DeepgramStreamSession,
+      finalizedUtterances: new Set<string>(),
+      speculative: {
+        utteranceId: '',
+        lastWords: 0,
+        lastDispatchedAt: 0,
+        inFlight: false,
+      },
+    };
+
+    const session = this.deepgram.createSession(
+      {
+        sourceLanguage: meeting.sourceLanguage,
+        baseOffsetMs: payload.baseOffsetMs ?? 0,
+      },
+      {
+        onInterim: ({ utteranceId, sourceText, startMs, endMs }) => {
+          this.server.to(room).emit('transcript:interim', {
+            meetingId: payload.meetingId,
+            utteranceId,
+            chunkId: utteranceId,
+            sourceText,
+            startMs,
+            endMs,
+          });
+
+          // Speculative rolling translation: start translating as soon as a
+          // partial clause reaches >= 4 words so the user sees translated text
+          // appear while the speaker is still mid-sentence.
+          if (entry.finalizedUtterances.has(utteranceId)) {
+            return;
+          }
+          if (entry.speculative.utteranceId !== utteranceId) {
+            entry.speculative = {
+              utteranceId,
+              lastWords: 0,
+              lastDispatchedAt: 0,
+              inFlight: false,
+            };
+          }
+          const words = sourceText.split(/\s+/).filter(Boolean).length;
+          const now = Date.now();
+          if (
+            !entry.speculative.inFlight &&
+            words >= 4 &&
+            words - entry.speculative.lastWords >= 3 &&
+            now - entry.speculative.lastDispatchedAt >= 550
+          ) {
+            entry.speculative.inFlight = true;
+            entry.speculative.lastWords = words;
+            entry.speculative.lastDispatchedAt = now;
+
+            void this.translation
+              .translateLineStream(
+                sourceText,
+                meeting.targetLanguage,
+                meeting.sourceLanguage ?? undefined,
+                (delta) => {
+                  if (!entry.finalizedUtterances.has(utteranceId)) {
+                    this.server.to(room).emit('transcript:translation-delta', {
+                      meetingId: payload.meetingId,
+                      utteranceId,
+                      chunkId: utteranceId,
+                      translatedText: delta,
+                    });
+                  }
+                },
+              )
+              .catch(() => {
+                // Speculative translation failures are silent; final pass handles errors.
+              })
+              .finally(() => {
+                if (entry.speculative.utteranceId === utteranceId) {
+                  entry.speculative.inFlight = false;
+                }
+              });
+          }
+        },
+        onUtteranceFinal: ({
+          utteranceId,
+          sourceText,
+          detectedLanguage,
+          startMs,
+          endMs,
+        }) => {
+          entry.finalizedUtterances.add(utteranceId);
+          if (entry.finalizedUtterances.size > 100) {
+            const oldest = entry.finalizedUtterances.values().next().value;
+            if (oldest) entry.finalizedUtterances.delete(oldest);
+          }
+
+          // Start translation immediately in parallel with previous utterances;
+          // only the DB insert + emit order is serialized via translateChain.
+          const translationPromise = this.translation.translateLineStream(
+            sourceText,
+            meeting.targetLanguage,
+            detectedLanguage ?? meeting.sourceLanguage ?? undefined,
+            (delta) => {
+              this.server.to(room).emit('transcript:translation-delta', {
+                meetingId: payload.meetingId,
+                utteranceId,
+                chunkId: utteranceId,
+                translatedText: delta,
+              });
+            },
+          );
+
+          entry.translateChain = entry.translateChain
+            .then(async () => {
+              const translatedText = await translationPromise;
+
+              const saved = await this.prisma.transcriptSegment.create({
+                data: {
+                  meetingId: payload.meetingId,
+                  sourceText,
+                  translatedText,
+                  sourceLanguage:
+                    detectedLanguage ?? meeting.sourceLanguage,
+                  targetLanguage: meeting.targetLanguage,
+                  startMs,
+                  endMs,
+                  status: 'FINAL',
+                },
+              });
+
+              this.server.to(room).emit('transcript:final', {
+                id: saved.id,
+                meetingId: payload.meetingId,
+                chunkId: utteranceId,
+                utteranceId,
+                sourceText: saved.sourceText,
+                translatedText: saved.translatedText,
+                startMs: saved.startMs,
+                endMs: saved.endMs,
+              });
+            })
+            .catch((err) => {
+              const message = err instanceof Error ? err.message : String(err);
+              this.logger.error(
+                `Streaming translation failed for ${payload.meetingId}: ${message}`,
+              );
+              client.emit('meeting:error', {
+                message: 'Failed to translate live utterance',
+              });
+            });
+        },
+        onError: (message) => {
+          this.logger.error(`Deepgram error for ${payload.meetingId}: ${message}`);
+          client.emit('meeting:error', {
+            message: 'Streaming transcription error',
+          });
+        },
+      },
+    );
+
+    entry.session = session;
+    this.activeStreams.set(client.id, entry);
+    client.data.meetingId = payload.meetingId;
+    await client.join(room);
+    client.emit('meeting:stream-ready', {
+      meetingId: payload.meetingId,
+      mode: 'deepgram',
+    });
+  }
+
+  @SubscribeMessage('meeting:pcm-chunk')
+  handlePcmChunk(
+    client: AuthenticatedSocket,
+    payload: PcmChunkPayload,
+  ): void {
+    const entry = this.activeStreams.get(client.id);
+    if (!entry || entry.meetingId !== payload.meetingId || !payload.pcm) {
+      return;
+    }
+
+    const buffer = Buffer.isBuffer(payload.pcm)
+      ? payload.pcm
+      : Buffer.from(payload.pcm as ArrayBuffer);
+    entry.session.sendAudio(buffer);
+  }
+
+  @SubscribeMessage('meeting:stream-stop')
+  async handleStreamStop(client: AuthenticatedSocket): Promise<void> {
+    await this.closeClientStream(client.id);
+  }
+
+  private async closeClientStream(clientId: string): Promise<void> {
+    const entry = this.activeStreams.get(clientId);
+    if (!entry) return;
+    this.activeStreams.delete(clientId);
+
+    const seconds = entry.session.getStreamedSeconds();
+    entry.session.close();
+
+    // Wait briefly for in-flight translation of flushed tail utterances.
+    await entry.translateChain.catch(() => {});
+
+    if (seconds > 0) {
+      await this.usage
+        .record({
+          userId: entry.userId,
+          kind: 'TRANSCRIPTION',
+          model: this.deepgram.getModel(),
+          inputUnits: seconds,
+          resourceType: 'MEETING',
+          resourceId: entry.meetingId,
+        })
+        .catch(() => {});
+    }
   }
 
   /**
@@ -191,13 +472,13 @@ export class RealtimeGateway
           meeting.sourceLanguage ?? undefined,
         );
 
-        const sourceText =
-          transcription.segments
-            .map((segment) => segment.sourceText)
-            .join(' ')
-            .trim() || '';
+        const subtitleSegments = splitIntoSubtitleSegments(
+          transcription.segments,
+          payload.startMs ?? 0,
+          transcription.durationMs ?? 0,
+        );
 
-        if (!sourceText) {
+        if (subtitleSegments.length === 0) {
           // Nothing intelligible in this chunk. Tell the client so it can keep
           // showing "listening" instead of looking frozen, and skip the (paid)
           // translation call entirely.
@@ -208,53 +489,60 @@ export class RealtimeGateway
           return;
         }
 
-        // Partial: show the source text immediately so the UI updates per word
-        // group instead of waiting for the (slower) translation call.
+        const partialSourceText = subtitleSegments
+          .map((segment) => segment.sourceText)
+          .join(' ');
+        const firstStartMs = subtitleSegments[0]!.startMs;
+        const lastEndMs = subtitleSegments[subtitleSegments.length - 1]!.endMs;
+
+        // Partial: show the source lines immediately so the UI updates as soon as
+        // STT returns, without waiting for the translation call.
         this.server.to(room).emit('transcript:partial', {
           meetingId: payload.meetingId,
           chunkId,
-          sourceText,
-          startMs: payload.startMs ?? 0,
-          endMs: payload.endMs ?? transcription.durationMs ?? 0,
+          sourceText: partialSourceText,
+          segments: subtitleSegments,
+          startMs: firstStartMs,
+          endMs: lastEndMs,
         });
 
         const translatedSegments = await this.translation.translateSegments(
-          transcription.segments,
+          subtitleSegments,
           meeting.targetLanguage,
           transcription.detectedLanguage ?? meeting.sourceLanguage ?? undefined,
         );
 
-        const translatedText = translatedSegments
-          .map((segment) => segment.translatedText)
-          .join(' ')
-          .trim();
+        const detectedOrMeetingSource =
+          transcription.detectedLanguage ?? meeting.sourceLanguage;
 
-        const startMs = payload.startMs ?? 0;
-        const endMs = payload.endMs ?? transcription.durationMs ?? 0;
+        const savedSegments = await this.prisma.$transaction(
+          translatedSegments.map((segment) =>
+            this.prisma.transcriptSegment.create({
+              data: {
+                meetingId: payload.meetingId,
+                sourceText: segment.sourceText,
+                translatedText: segment.translatedText.trim(),
+                sourceLanguage: detectedOrMeetingSource,
+                targetLanguage: meeting.targetLanguage,
+                startMs: segment.startMs,
+                endMs: segment.endMs,
+                status: 'FINAL',
+              },
+            }),
+          ),
+        );
 
-        const saved = await this.prisma.transcriptSegment.create({
-          data: {
+        for (const saved of savedSegments) {
+          this.server.to(room).emit('transcript:final', {
+            id: saved.id,
             meetingId: payload.meetingId,
-            sourceText,
-            translatedText,
-            sourceLanguage:
-              transcription.detectedLanguage ?? meeting.sourceLanguage,
-            targetLanguage: meeting.targetLanguage,
-            startMs,
-            endMs,
-            status: 'FINAL',
-          },
-        });
-
-        this.server.to(room).emit('transcript:final', {
-          id: saved.id,
-          meetingId: payload.meetingId,
-          chunkId,
-          sourceText: saved.sourceText,
-          translatedText: saved.translatedText,
-          startMs: saved.startMs,
-          endMs: saved.endMs,
-        });
+            chunkId,
+            sourceText: saved.sourceText,
+            translatedText: saved.translatedText,
+            startMs: saved.startMs,
+            endMs: saved.endMs,
+          });
+        }
 
         await this.usage.record({
           userId,

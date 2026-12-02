@@ -19,8 +19,9 @@ describe('validateEnv', () => {
   });
 
   it('coerces numeric strings', () => {
-    const env = validateEnv({ ...baseEnv, API_PORT: '4000' });
+    const env = validateEnv({ ...baseEnv, API_PORT: '4000', PORT: '10000' });
     expect(env.API_PORT).toBe(4000);
+    expect(env.PORT).toBe(10000);
   });
 
   it('throws when DATABASE_URL is missing', () => {

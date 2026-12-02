@@ -1,30 +1,61 @@
-# Production-ish stack for a single VM (e.g. Oracle Cloud Always Free).
+# Production stack for a single VM (e.g. Oracle Cloud Always Free Ampere A1).
+# Architecture: External PostgreSQL (Neon) + local Docker Redis + API + Worker + Caddy TLS.
 # Usage: docker compose -f compose.prod.yaml --env-file .env up -d --build
 #
-# Requires in .env:
+# Required in .env:
 #   DOMAIN=api.example.com
-#   POSTGRES_PASSWORD=...
-#   REDIS_PASSWORD=...
-#   JWT_ACCESS_SECRET=... JWT_REFRESH_SECRET=...
-#   AI_PROVIDER=groq AI_API_KEY=...
+#   API_URL=https://api.example.com
+#   WEB_URL=https://app.example.com
 #   CORS_ORIGIN=https://app.example.com
+#   DATABASE_URL=postgresql://... (Neon Direct URL, without -pooler, ending with ?sslmode=require)
+#   REDIS_PASSWORD=...
+#   JWT_ACCESS_SECRET=...
+#   JWT_REFRESH_SECRET=...
+#   AI_PROVIDER=groq
+#   AI_API_KEY=...
+#   DEEPGRAM_API_KEY=...
+
+x-app-env: &app-env
+  NODE_ENV: production
+  APP_NAME: ${APP_NAME:-LinguaFlow AI}
+  API_PORT: 3000
+  API_URL: ${API_URL:-https://${DOMAIN}}
+  WEB_URL: ${WEB_URL:-https://${DOMAIN}}
+  CORS_ORIGIN: ${CORS_ORIGIN:?set CORS_ORIGIN}
+  DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET}
+  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set JWT_REFRESH_SECRET}
+  JWT_ACCESS_EXPIRES_IN: ${JWT_ACCESS_EXPIRES_IN:-15m}
+  JWT_REFRESH_EXPIRES_IN: ${JWT_REFRESH_EXPIRES_IN:-7d}
+  JWT_EXTENSION_EXPIRES_IN: ${JWT_EXTENSION_EXPIRES_IN:-30d}
+  GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  AI_PROVIDER: ${AI_PROVIDER:-groq}
+  AI_API_KEY: ${AI_API_KEY:-}
+  AI_BASE_URL: ${AI_BASE_URL:-}
+  AI_TRANSCRIPTION_MODEL: ${AI_TRANSCRIPTION_MODEL:-}
+  AI_TRANSLATION_MODEL: ${AI_TRANSLATION_MODEL:-}
+  AI_TEXT_API_KEY: ${AI_TEXT_API_KEY:-}
+  AI_TEXT_BASE_URL: ${AI_TEXT_BASE_URL:-}
+  AI_TTS_MODEL: ${AI_TTS_MODEL:-}
+  AI_TTS_VOICE: ${AI_TTS_VOICE:-}
+  AI_REALTIME_TRANSCRIPTION_MODEL: ${AI_REALTIME_TRANSCRIPTION_MODEL:-}
+  DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+  DEEPGRAM_MODEL: ${DEEPGRAM_MODEL:-nova-3}
+  MAX_VIDEO_SIZE_MB: ${MAX_VIDEO_SIZE_MB:-500}
+  MAX_AUDIO_SIZE_MB: ${MAX_AUDIO_SIZE_MB:-100}
+  STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+  S3_ENDPOINT: ${S3_ENDPOINT:-}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_BUCKET: ${S3_BUCKET:-linguaflow}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-}
+  S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-}
+  UPLOAD_DIR: /data/uploads
 
 services:
-  postgres:
-    image: postgres:17-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB:-linguaflow}
-      POSTGRES_USER: ${POSTGRES_USER:-linguaflow}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -43,69 +74,35 @@ services:
     build: .
     restart: unless-stopped
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
     environment:
-      NODE_ENV: production
-      API_PORT: 3000
-      DATABASE_URL: postgresql://${POSTGRES_USER:-linguaflow}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-linguaflow}?schema=public
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
-      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
-      CORS_ORIGIN: ${CORS_ORIGIN}
-      AI_PROVIDER: ${AI_PROVIDER:-groq}
-      AI_API_KEY: ${AI_API_KEY}
-      AI_BASE_URL: ${AI_BASE_URL:-}
-      AI_TRANSCRIPTION_MODEL: ${AI_TRANSCRIPTION_MODEL:-}
-      AI_TRANSLATION_MODEL: ${AI_TRANSLATION_MODEL:-}
-      AI_TTS_MODEL: ${AI_TTS_MODEL:-}
-      AI_TTS_VOICE: ${AI_TTS_VOICE:-}
-      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
-      S3_ENDPOINT: ${S3_ENDPOINT:-}
-      S3_REGION: ${S3_REGION:-us-east-1}
-      S3_BUCKET: ${S3_BUCKET:-linguaflow}
-      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
-      S3_SECRET_KEY: ${S3_SECRET_KEY:-}
-      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-}
-      UPLOAD_DIR: /data/uploads
+      <<: *app-env
     volumes:
       - uploads_data:/data/uploads
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/v1/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     command: >
-      sh -c "node dist/main"
+      sh -c "node node_modules/prisma/build/index.js migrate deploy && node dist/main"
 
   worker:
     build: .
     restart: unless-stopped
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
     environment:
-      NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER:-linguaflow}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-linguaflow}?schema=public
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
-      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
-      AI_PROVIDER: ${AI_PROVIDER:-groq}
-      AI_API_KEY: ${AI_API_KEY}
-      AI_BASE_URL: ${AI_BASE_URL:-}
-      AI_TRANSCRIPTION_MODEL: ${AI_TRANSCRIPTION_MODEL:-}
-      AI_TRANSLATION_MODEL: ${AI_TRANSLATION_MODEL:-}
-      AI_TTS_MODEL: ${AI_TTS_MODEL:-}
-      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
-      S3_ENDPOINT: ${S3_ENDPOINT:-}
-      S3_REGION: ${S3_REGION:-us-east-1}
-      S3_BUCKET: ${S3_BUCKET:-linguaflow}
-      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
-      S3_SECRET_KEY: ${S3_SECRET_KEY:-}
-      UPLOAD_DIR: /data/uploads
+      <<: *app-env
     volumes:
       - uploads_data:/data/uploads
     command: ["node", "dist/worker"]
@@ -126,7 +123,6 @@ services:
       - caddy_config:/config
 
 volumes:
-  postgres_data:
   redis_data:
   uploads_data:
   caddy_data:

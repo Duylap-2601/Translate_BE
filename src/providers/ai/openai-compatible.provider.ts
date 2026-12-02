@@ -11,19 +11,35 @@ import type {
   TranscriptionResult,
 } from './ai-provider.interface.js';
 
+function isReasoningModel(model: string): boolean {
+  const normalized = model.toLowerCase();
+  return (
+    normalized.includes('gpt-oss') ||
+    normalized.startsWith('o1') ||
+    normalized.startsWith('o3') ||
+    normalized.startsWith('o4') ||
+    normalized.startsWith('gpt-5')
+  );
+}
+
 /**
  * Works with any OpenAI-compatible endpoint. Pick the backend via AI_PROVIDER
- * / AI_BASE_URL in the environment; no code change needed to switch.
+ * / AI_BASE_URL in the environment; optionally route text completions
+ * (translation/summary) through AI_TEXT_BASE_URL + AI_TEXT_API_KEY so STT
+ * can stay on Groq Whisper while translation uses Gemini Flash-Lite or OpenAI.
  */
 export class OpenAiCompatibleProvider implements AiProvider {
   private readonly logger = new Logger(OpenAiCompatibleProvider.name);
   private readonly client: OpenAI | null;
+  private readonly textClient: OpenAI | null;
   private readonly provider: string;
 
   constructor(private readonly config: ConfigService) {
     const provider = config.get<string>('ai.provider') ?? 'openai';
     const apiKey = config.get<string>('ai.apiKey');
     const baseUrl = config.get<string>('ai.baseUrl');
+    const textApiKey = config.get<string>('ai.textApiKey') ?? apiKey;
+    const textBaseUrl = config.get<string>('ai.textBaseUrl') ?? baseUrl;
     this.provider = provider;
 
     // Ollama / LocalAI / custom self-hosted servers may not require an API key.
@@ -33,10 +49,23 @@ export class OpenAiCompatibleProvider implements AiProvider {
     if (apiKey || keyless) {
       this.client = new OpenAI({
         apiKey: apiKey || 'not-needed',
+        timeout: 20_000,
+        maxRetries: 2,
         ...(baseUrl ? { baseURL: baseUrl } : {}),
       });
     } else {
       this.client = null;
+    }
+
+    if (config.get<string>('ai.textApiKey') || config.get<string>('ai.textBaseUrl')) {
+      this.textClient = new OpenAI({
+        apiKey: textApiKey || 'not-needed',
+        timeout: 20_000,
+        maxRetries: 2,
+        ...(textBaseUrl ? { baseURL: textBaseUrl } : {}),
+      });
+    } else {
+      this.textClient = this.client;
     }
 
     if (!this.client) {
@@ -46,13 +75,14 @@ export class OpenAiCompatibleProvider implements AiProvider {
     }
   }
 
-  private requireClient(): OpenAI {
-    if (!this.client) {
+  private requireClient(kind: 'default' | 'text' = 'default'): OpenAI {
+    const selected = kind === 'text' ? this.textClient : this.client;
+    if (!selected) {
       throw new Error(
         `AI provider "${this.provider}" is not configured (missing AI_API_KEY)`,
       );
     }
-    return this.client;
+    return selected;
   }
 
   private requireModel(value: string | undefined, feature: string): string {
@@ -103,17 +133,55 @@ export class OpenAiCompatibleProvider implements AiProvider {
     model: string,
     options: CompleteOptions = {},
   ): Promise<string> {
-    const client = this.requireClient();
+    const client = this.requireClient('text');
+    const reasoningEffort =
+      options.reasoningEffort ??
+      (isReasoningModel(model) ? 'low' : undefined);
+
     const response = await client.chat.completions.create({
       model,
       messages,
       temperature: options.temperature ?? 0.2,
+      ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
       ...(options.responseFormat === 'json_object'
         ? { response_format: { type: 'json_object' } }
         : {}),
     });
 
     return response.choices[0]?.message?.content?.trim() ?? '';
+  }
+
+  async completeStream(
+    messages: ChatMessage[],
+    model: string,
+    options: CompleteOptions,
+    onDelta: (accumulatedText: string) => void,
+  ): Promise<string> {
+    const client = this.requireClient('text');
+    const reasoningEffort =
+      options.reasoningEffort ??
+      (isReasoningModel(model) ? 'low' : undefined);
+
+    const stream = await client.chat.completions.create({
+      model,
+      messages,
+      temperature: options.temperature ?? 0.2,
+      stream: true,
+      ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+    });
+
+    let accumulated = '';
+    for await (const chunk of stream) {
+      const delta = chunk.choices[0]?.delta?.content;
+      if (delta) {
+        accumulated += delta;
+        onDelta(accumulated);
+      }
+    }
+
+    return accumulated.trim();
   }
 
   async synthesizeSpeech(

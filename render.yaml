@@ -1,0 +1,47 @@
+services:
+  - type: web
+    name: linguaflow-api
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: feat/streaming-deepgram-groq
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_NAME
+        value: LinguaFlow AI
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: JWT_ACCESS_EXPIRES_IN
+        value: 15m
+      - key: JWT_REFRESH_EXPIRES_IN
+        value: 7d
+      - key: JWT_EXTENSION_EXPIRES_IN
+        value: 30d
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: AI_PROVIDER
+        value: groq
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_TRANSLATION_MODEL
+        value: llama-3.1-8b-instant
+      - key: AI_TEXT_API_KEY
+        sync: false
+      - key: AI_TEXT_BASE_URL
+        sync: false
+      - key: DEEPGRAM_API_KEY
+        sync: false
+      - key: DEEPGRAM_MODEL
+        value: nova-3
+      - key: STORAGE_DRIVER
+        value: local

@@ -24,7 +24,9 @@ export interface ChatMessage {
 
 export interface CompleteOptions {
   temperature?: number;
+  maxTokens?: number;
   responseFormat?: 'json_object';
+  reasoningEffort?: 'low' | 'medium' | 'high';
 }
 
 export interface SpeechOptions {
@@ -43,6 +45,12 @@ export interface AiProvider {
     messages: ChatMessage[],
     model: string,
     options?: CompleteOptions,
+  ): Promise<string>;
+  completeStream?(
+    messages: ChatMessage[],
+    model: string,
+    options: CompleteOptions,
+    onDelta: (accumulatedText: string) => void,
   ): Promise<string>;
   synthesizeSpeech(text: string, options?: SpeechOptions): Promise<Buffer>;
 }
