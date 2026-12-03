@@ -15,11 +15,20 @@ function isReasoningModel(model: string): boolean {
   const normalized = model.toLowerCase();
   return (
     normalized.includes('gpt-oss') ||
+    normalized.includes('qwen3') ||
+    normalized.includes('deepseek-r1') ||
     normalized.startsWith('o1') ||
     normalized.startsWith('o3') ||
     normalized.startsWith('o4') ||
     normalized.startsWith('gpt-5')
   );
+}
+
+function resolveReasoningEffort(
+  model: string,
+  options: CompleteOptions,
+): CompleteOptions['reasoningEffort'] {
+  return isReasoningModel(model) ? (options.reasoningEffort ?? 'low') : undefined;
 }
 
 /**
@@ -134,9 +143,7 @@ export class OpenAiCompatibleProvider implements AiProvider {
     options: CompleteOptions = {},
   ): Promise<string> {
     const client = this.requireClient('text');
-    const reasoningEffort =
-      options.reasoningEffort ??
-      (isReasoningModel(model) ? 'low' : undefined);
+    const reasoningEffort = resolveReasoningEffort(model, options);
 
     const response = await client.chat.completions.create({
       model,
@@ -159,9 +166,7 @@ export class OpenAiCompatibleProvider implements AiProvider {
     onDelta: (accumulatedText: string) => void,
   ): Promise<string> {
     const client = this.requireClient('text');
-    const reasoningEffort =
-      options.reasoningEffort ??
-      (isReasoningModel(model) ? 'low' : undefined);
+    const reasoningEffort = resolveReasoningEffort(model, options);
 
     const stream = await client.chat.completions.create({
       model,

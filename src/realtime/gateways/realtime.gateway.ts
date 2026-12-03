@@ -350,12 +350,15 @@ export class RealtimeGateway
               });
             })
             .catch((err) => {
-              const message = err instanceof Error ? err.message : String(err);
+              const raw = err instanceof Error ? err.message : String(err);
+              const detail = raw
+                .replace(/(gsk_|sk-|AIza)[A-Za-z0-9_-]+/g, '[redacted]')
+                .slice(0, 140);
               this.logger.error(
-                `Streaming translation failed for ${payload.meetingId}: ${message}`,
+                `Streaming translation failed for ${payload.meetingId}: ${raw}`,
               );
               client.emit('meeting:error', {
-                message: 'Failed to translate live utterance',
+                message: `Failed to translate live utterance: ${detail}`,
               });
             });
         },
