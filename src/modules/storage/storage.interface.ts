@@ -18,6 +18,8 @@ export interface StorageStreamResult {
 export interface StorageService {
   /** Persist bytes under a logical key (e.g. "videos/<user>/x.mp4"). */
   save(key: string, data: Buffer): Promise<StoredFile>;
+  /** Stream a local file directly into storage without buffering it in memory. */
+  saveFile?(key: string, localPath: string): Promise<StoredFile>;
   /** Read bytes back by key. */
   read(key: string): Promise<Buffer>;
   /** Open a readable stream for media playback (supports HTTP byte Range). */

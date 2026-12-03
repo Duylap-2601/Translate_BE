@@ -62,7 +62,7 @@ export class MediaService {
       '-ar',
       '16000',
       '-b:a',
-      '64k',
+      '32k',
       '-f',
       'mp3',
       outputPath,

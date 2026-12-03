@@ -196,4 +196,13 @@ export class VideosController {
   ) {
     return this.videosService.generateSummary(user.id, videoId);
   }
+
+  @Post(':videoId/retry')
+  @ApiOperation({ summary: 'Retry processing for a failed or stalled video' })
+  retry(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('videoId', new ParseUUIDPipe()) videoId: string,
+  ): Promise<VideoDetail> {
+    return this.videosService.retryProcessing(user.id, videoId);
+  }
 }

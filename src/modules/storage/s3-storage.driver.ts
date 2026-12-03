@@ -7,9 +7,11 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { createHash } from 'node:crypto';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdir, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import type {
   StorageService,
@@ -59,6 +61,19 @@ export class S3StorageDriver implements StorageService {
       }),
     );
     return { key, size: data.length };
+  }
+
+  async saveFile(key: string, localPath: string): Promise<StoredFile> {
+    const info = await stat(localPath);
+    await this.client.send(
+      new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: key,
+        Body: createReadStream(localPath),
+        ContentLength: info.size,
+      }),
+    );
+    return { key, size: info.size };
   }
 
   async read(key: string): Promise<Buffer> {
@@ -121,10 +136,10 @@ export class S3StorageDriver implements StorageService {
   }
 
   async getLocalPath(key: string): Promise<string> {
-    const buffer = await this.read(key);
     const target = this.cachePath(key);
     await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, buffer);
+    const { stream } = await this.openStream(key);
+    await pipeline(stream, createWriteStream(target));
     return target;
   }
 

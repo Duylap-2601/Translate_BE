@@ -15,7 +15,7 @@ export interface TranslatedSegment {
 }
 
 const BATCH_SIZE = 25;
-const BATCH_CONCURRENCY = 3;
+const BATCH_CONCURRENCY = 2;
 
 @Injectable()
 export class TranslationService {

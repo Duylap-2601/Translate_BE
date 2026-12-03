@@ -1,7 +1,7 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createReadStream } from 'node:fs';
-import { readFile, mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { readFile, copyFile, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type {
   StorageService,
@@ -55,6 +55,14 @@ export class LocalStorageDriver implements StorageService {
     await mkdir(dirname(target), { recursive: true });
     await writeFile(target, data);
     return { key, path: target, size: data.length };
+  }
+
+  async saveFile(key: string, localPath: string): Promise<StoredFile> {
+    const target = this.resolvePath(key);
+    await mkdir(dirname(target), { recursive: true });
+    await copyFile(localPath, target);
+    const info = await stat(target);
+    return { key, path: target, size: info.size };
   }
 
   async read(key: string): Promise<Buffer> {

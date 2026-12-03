@@ -58,8 +58,8 @@ export class OpenAiCompatibleProvider implements AiProvider {
     if (apiKey || keyless) {
       this.client = new OpenAI({
         apiKey: apiKey || 'not-needed',
-        timeout: 20_000,
-        maxRetries: 2,
+        timeout: 120_000,
+        maxRetries: 3,
         ...(baseUrl ? { baseURL: baseUrl } : {}),
       });
     } else {
@@ -69,8 +69,8 @@ export class OpenAiCompatibleProvider implements AiProvider {
     if (config.get<string>('ai.textApiKey') || config.get<string>('ai.textBaseUrl')) {
       this.textClient = new OpenAI({
         apiKey: textApiKey || 'not-needed',
-        timeout: 20_000,
-        maxRetries: 2,
+        timeout: 90_000,
+        maxRetries: 3,
         ...(textBaseUrl ? { baseURL: textBaseUrl } : {}),
       });
     } else {

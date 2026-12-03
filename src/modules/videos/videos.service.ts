@@ -81,6 +81,7 @@ export interface VideoDetail {
   errorMessage: string | null;
   voiceStatus: string | null;
   voiceAudioKey: string | null;
+  progress?: number | null;
   createdAt: Date;
   updatedAt: Date;
   segments?: VideoSegmentView[];
@@ -99,6 +100,7 @@ type VideoRow = {
   errorMessage: string | null;
   voiceStatus: string | null;
   voiceAudioKey: string | null;
+  progress?: number | null;
   createdAt: Date;
   updatedAt: Date;
   segments?: VideoSegmentView[];
@@ -173,7 +175,11 @@ export class VideosService {
     }
 
     const videoKey = `videos/${userId}/${randomUUID()}${ext}`;
-    await this.storage.save(videoKey, await readFile(file.path));
+    if (this.storage.saveFile) {
+      await this.storage.saveFile(videoKey, file.path);
+    } else {
+      await this.storage.save(videoKey, await readFile(file.path));
+    }
     await this.media.removeFile(file.path);
 
     const title =
@@ -237,25 +243,62 @@ export class VideosService {
   async getById(userId: string, videoId: string): Promise<VideoDetail> {
     await this.assertOwnership(userId, videoId);
 
-    const video = await this.prisma.video.findUniqueOrThrow({
-      where: { id: videoId },
-      include: {
-        segments: {
-          orderBy: { startMs: 'asc' },
-          select: {
-            id: true,
-            startMs: true,
-            endMs: true,
-            sourceText: true,
-            translatedText: true,
-            speakerId: true,
+    const [video, latestJob] = await Promise.all([
+      this.prisma.video.findUniqueOrThrow({
+        where: { id: videoId },
+        include: {
+          segments: {
+            orderBy: { startMs: 'asc' },
+            select: {
+              id: true,
+              startMs: true,
+              endMs: true,
+              sourceText: true,
+              translatedText: true,
+              speakerId: true,
+            },
           },
+          summary: true,
         },
-        summary: true,
+      }),
+      this.prisma.processingJob.findFirst({
+        where: { resourceType: 'VIDEO', resourceId: videoId },
+        orderBy: { createdAt: 'desc' },
+        select: { progress: true },
+      }),
+    ]);
+
+    return this.toDetail({
+      ...video,
+      progress: latestJob?.progress ?? null,
+    });
+  }
+
+  async retryProcessing(userId: string, videoId: string): Promise<VideoDetail> {
+    const video = await this.assertOwnership(userId, videoId);
+    if (video.status === 'COMPLETED') {
+      return this.getById(userId, videoId);
+    }
+
+    await this.prisma.video.update({
+      where: { id: videoId },
+      data: { status: 'QUEUED', errorMessage: null },
+    });
+
+    await this.prisma.processingJob.create({
+      data: {
+        userId,
+        resourceType: 'VIDEO',
+        resourceId: videoId,
+        jobType: 'VIDEO_PROCESSING',
+        status: 'QUEUED',
+        progress: 0,
       },
     });
 
-    return this.toDetail(video);
+    await this.queue.enqueueVideoProcessing({ videoId, userId });
+    this.logger.log(`Re-queued video ${videoId} for user ${userId}`);
+    return this.getById(userId, videoId);
   }
 
   async remove(userId: string, videoId: string): Promise<{ deleted: true }> {
@@ -441,6 +484,7 @@ export class VideosService {
       errorMessage: video.errorMessage,
       voiceStatus: video.voiceStatus,
       voiceAudioKey: video.voiceAudioKey,
+      ...(video.progress !== undefined ? { progress: video.progress } : {}),
       createdAt: video.createdAt,
       updatedAt: video.updatedAt,
       segments: video.segments,
