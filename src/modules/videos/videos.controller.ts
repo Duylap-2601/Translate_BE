@@ -3,14 +3,19 @@ import {
   Controller,
   Delete,
   Get,
+  HttpStatus,
   Param,
   ParseUUIDPipe,
   Post,
   Query,
+  Req,
   Res,
+  UnauthorizedException,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
   ApiBearerAuth,
@@ -24,12 +29,14 @@ import { diskStorage } from 'multer';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { extname } from 'node:path';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 
 import {
   CurrentUser,
   type AuthenticatedUser,
 } from '../../common/decorators/current-user.decorator.js';
+import { Public } from '../../common/decorators/public.decorator.js';
+import type { JwtPayload } from '../auth/auth.service.js';
 import { VideosService, type VideoDetail } from './videos.service.js';
 import { CreateVideoDto } from './dto/create-video.dto.js';
 import { ListVideosQueryDto } from './dto/list-videos-query.dto.js';
@@ -38,7 +45,11 @@ import { ListVideosQueryDto } from './dto/list-videos-query.dto.js';
 @ApiBearerAuth()
 @Controller('videos')
 export class VideosController {
-  constructor(private readonly videosService: VideosService) {}
+  constructor(
+    private readonly videosService: VideosService,
+    private readonly jwtService: JwtService,
+    private readonly config: ConfigService,
+  ) {}
 
   @Post()
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
@@ -118,5 +129,71 @@ export class VideosController {
     res.setHeader('Content-Type', 'audio/mpeg');
     res.setHeader('Content-Length', data.length.toString());
     res.end(data);
+  }
+
+  @Public()
+  @Get(':videoId/file')
+  @ApiOperation({ summary: 'Stream the uploaded video file (supports HTTP Range)' })
+  async getVideoFile(
+    @Param('videoId', new ParseUUIDPipe()) videoId: string,
+    @Query('token') queryToken: string | undefined,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    const authHeader = req.headers.authorization;
+    const bearer =
+      authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : undefined;
+    const token = bearer || queryToken?.trim();
+    if (!token) {
+      throw new UnauthorizedException('Missing authentication token');
+    }
+
+    let payload: JwtPayload;
+    try {
+      payload = await this.jwtService.verifyAsync<JwtPayload>(token, {
+        secret: this.config.get<string>('jwt.accessSecret'),
+      });
+    } catch {
+      throw new UnauthorizedException('Invalid or expired token');
+    }
+
+    const result = await this.videosService.openVideoStream(
+      payload.sub,
+      videoId,
+      req.headers.range,
+    );
+
+    res.status(
+      result.contentRange ? HttpStatus.PARTIAL_CONTENT : HttpStatus.OK,
+    );
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    if (result.contentLength !== undefined) {
+      res.setHeader('Content-Length', result.contentLength.toString());
+    }
+    if (result.contentRange) {
+      res.setHeader('Content-Range', result.contentRange);
+    }
+
+    result.stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(HttpStatus.NOT_FOUND).end();
+      } else {
+        res.destroy();
+      }
+    });
+    result.stream.pipe(res);
+  }
+
+  @Post(':videoId/summary')
+  @ApiOperation({ summary: 'Generate or refresh overview and key points for a video' })
+  generateSummary(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('videoId', new ParseUUIDPipe()) videoId: string,
+  ) {
+    return this.videosService.generateSummary(user.id, videoId);
   }
 }

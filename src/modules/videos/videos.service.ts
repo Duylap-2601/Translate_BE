@@ -4,16 +4,24 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   PayloadTooLargeException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
 import { readFile, rm } from 'node:fs/promises';
 import { extname, join } from 'node:path';
+import { Readable } from 'node:stream';
 
 import { PrismaService } from '../../database/prisma.service.js';
-import { STORAGE_SERVICE, type StorageService } from '../storage/storage.interface.js';
+import {
+  STORAGE_SERVICE,
+  type StorageService,
+  type StorageStreamResult,
+} from '../storage/storage.interface.js';
 import { MediaService } from '../media/media.service.js';
+import { SummariesService } from '../summaries/summaries.service.js';
+import { UsageService } from '../usage/usage.service.js';
 import { QueueService } from '../../queue/queue.service.js';
 
 import type { CreateVideoDto } from './dto/create-video.dto.js';
@@ -40,6 +48,27 @@ export interface VideoSegmentView {
   speakerId: string | null;
 }
 
+const VIDEO_MIME_TYPES: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+};
+
+export interface VideoSummaryView {
+  id: string;
+  videoId: string;
+  overview: string;
+  keyPoints: string[];
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 export interface VideoDetail {
   id: string;
   userId: string;
@@ -55,6 +84,7 @@ export interface VideoDetail {
   createdAt: Date;
   updatedAt: Date;
   segments?: VideoSegmentView[];
+  summary?: VideoSummaryView | null;
 }
 
 type VideoRow = {
@@ -72,6 +102,14 @@ type VideoRow = {
   createdAt: Date;
   updatedAt: Date;
   segments?: VideoSegmentView[];
+  summary?: {
+    id: string;
+    videoId: string;
+    overview: string;
+    keyPoints: unknown;
+    createdAt: Date;
+    updatedAt: Date;
+  } | null;
 };
 
 @Injectable()
@@ -87,6 +125,8 @@ export class VideosService {
     private readonly media: MediaService,
     private readonly queue: QueueService,
     config: ConfigService,
+    @Optional() private readonly summaries?: SummariesService,
+    @Optional() private readonly usage?: UsageService,
   ) {
     this.maxVideoSizeMb = config.get<number>('storage.maxVideoSizeMb') ?? 500;
     this.uploadDir = config.get<string>('storage.uploadDir') ?? './uploads';
@@ -211,6 +251,7 @@ export class VideosService {
             speakerId: true,
           },
         },
+        summary: true,
       },
     });
 
@@ -268,6 +309,108 @@ export class VideosService {
     };
   }
 
+  async openVideoStream(
+    userId: string,
+    videoId: string,
+    rangeHeader?: string,
+  ): Promise<StorageStreamResult & { contentType: string }> {
+    const video = await this.assertOwnership(userId, videoId);
+    const ext = extname(video.originalFileKey).toLowerCase();
+    const fallbackMime = VIDEO_MIME_TYPES[ext] ?? 'video/mp4';
+
+    if (this.storage.openStream) {
+      const result = await this.storage.openStream(
+        video.originalFileKey,
+        rangeHeader,
+      );
+      return {
+        ...result,
+        contentType: result.contentType || fallbackMime,
+      };
+    }
+
+    const buffer = await this.storage.read(video.originalFileKey);
+    return {
+      stream: Readable.from(buffer),
+      contentLength: buffer.length,
+      totalSize: buffer.length,
+      contentType: fallbackMime,
+    };
+  }
+
+  async generateSummary(
+    userId: string,
+    videoId: string,
+  ): Promise<VideoSummaryView> {
+    if (!this.summaries) {
+      throw new BadRequestException('Summary service is not available');
+    }
+    const video = await this.assertOwnership(userId, videoId);
+    if (video.status !== 'COMPLETED') {
+      throw new BadRequestException(
+        'Video must finish processing before generating an overview',
+      );
+    }
+
+    const segments = await this.prisma.transcriptSegment.findMany({
+      where: { videoId },
+      orderBy: { startMs: 'asc' },
+      select: { sourceText: true, translatedText: true, speakerId: true },
+    });
+    if (segments.length === 0) {
+      throw new BadRequestException(
+        'Video has no transcript segments to summarize',
+      );
+    }
+
+    const result = await this.summaries.generate(segments, {
+      title: video.title,
+      targetLanguage: video.targetLanguage,
+      kind: 'video',
+    });
+
+    const saved = await this.prisma.videoSummary.upsert({
+      where: { videoId },
+      create: {
+        videoId,
+        overview: result.overview,
+        keyPoints: result.keyPoints,
+      },
+      update: {
+        overview: result.overview,
+        keyPoints: result.keyPoints,
+      },
+    });
+
+    if (this.usage) {
+      await this.usage
+        .record({
+          userId,
+          kind: 'SUMMARY',
+          model: result.model,
+          inputUnits: segments.reduce(
+            (sum, s) => sum + (s.translatedText ?? s.sourceText).length,
+            0,
+          ),
+          outputUnits: result.overview.length,
+          resourceType: 'VIDEO',
+          resourceId: videoId,
+        })
+        .catch(() => undefined);
+    }
+
+    return {
+      id: saved.id,
+      videoId: saved.videoId,
+      overview: saved.overview,
+      keyPoints: Array.isArray(saved.keyPoints)
+        ? saved.keyPoints.filter((p): p is string => typeof p === 'string')
+        : [],
+      createdAt: saved.createdAt,
+      updatedAt: saved.updatedAt,
+    };
+  }
+
   private async assertOwnership(userId: string, videoId: string) {
     const video = await this.prisma.video.findFirst({
       where: { id: videoId, userId },
@@ -301,6 +444,24 @@ export class VideosService {
       createdAt: video.createdAt,
       updatedAt: video.updatedAt,
       segments: video.segments,
+      ...(video.summary !== undefined
+        ? {
+            summary: video.summary
+              ? {
+                  id: video.summary.id,
+                  videoId: video.summary.videoId,
+                  overview: video.summary.overview,
+                  keyPoints: Array.isArray(video.summary.keyPoints)
+                    ? video.summary.keyPoints.filter(
+                        (p): p is string => typeof p === 'string',
+                      )
+                    : [],
+                  createdAt: video.summary.createdAt,
+                  updatedAt: video.summary.updatedAt,
+                }
+              : null,
+          }
+        : {}),
     };
   }
 }

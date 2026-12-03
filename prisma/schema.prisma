@@ -83,8 +83,9 @@ model Video {
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
 
-  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   segments TranscriptSegment[]
+  summary  VideoSummary?
 
   @@index([userId])
   @@index([status])
@@ -134,6 +135,19 @@ model TranscriptSegment {
   @@index([meetingId, startMs])
   @@index([videoId, startMs])
   @@map("transcript_segments")
+}
+
+model VideoSummary {
+  id        String   @id @default(uuid()) @db.Uuid
+  videoId   String   @unique @db.Uuid
+  overview  String
+  keyPoints Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  video Video @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  @@map("video_summaries")
 }
 
 model MeetingSummary {

@@ -73,4 +73,27 @@ describe('SummariesService', () => {
       service.generate([{ sourceText: 'x' }], { title: 'T', targetLanguage: 'en' }),
     ).rejects.toThrow(/model/i);
   });
+
+  it('uses the video analyst prompt when kind is video', async () => {
+    const ai = {
+      complete: vi.fn().mockResolvedValue(
+        JSON.stringify({
+          overview: 'Video này nói về thiền định.',
+          keyPoints: ['Chú ý hơi thở'],
+          actionItems: [],
+        }),
+      ),
+    } as unknown as AiProvider;
+    const service = new SummariesService(ai, makeConfig());
+
+    const result = await service.generate(
+      [{ sourceText: 'Focus on breath', translatedText: 'Chú ý hơi thở' }],
+      { title: 'Meditation', targetLanguage: 'vi', kind: 'video' },
+    );
+
+    const systemMsg = (ai.complete as ReturnType<typeof vi.fn>).mock.calls[0][0][0]
+      .content as string;
+    expect(systemMsg).toContain('video content analyst');
+    expect(result.overview).toContain('thiền định');
+  });
 });

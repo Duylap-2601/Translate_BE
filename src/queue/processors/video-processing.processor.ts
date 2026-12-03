@@ -1,4 +1,4 @@
-import { Inject, Logger } from '@nestjs/common';
+import { Inject, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import type { Job } from 'bullmq';
@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 import { PrismaService } from '../../database/prisma.service.js';
 import { MediaService } from '../../modules/media/media.service.js';
+import { SummariesService } from '../../modules/summaries/summaries.service.js';
 import { TranscriptionService } from '../../modules/transcription/transcription.service.js';
 import { TranslationService } from '../../modules/translation/translation.service.js';
 import {
@@ -29,6 +30,7 @@ export class VideoProcessingProcessor extends WorkerHost {
     private readonly usage: UsageService,
     private readonly realtime: RealtimeGateway,
     private readonly config: ConfigService,
+    @Optional() private readonly summaries?: SummariesService,
   ) {
     super();
   }
@@ -147,6 +149,46 @@ export class VideoProcessingProcessor extends WorkerHost {
         resourceType: 'VIDEO',
         resourceId: videoId,
       });
+
+      if (this.summaries && translated.length > 0) {
+        try {
+          const summary = await this.summaries.generate(translated, {
+            title: video.title,
+            targetLanguage: video.targetLanguage,
+            kind: 'video',
+          });
+          await this.prisma.videoSummary.upsert({
+            where: { videoId },
+            create: {
+              videoId,
+              overview: summary.overview,
+              keyPoints: summary.keyPoints,
+            },
+            update: {
+              overview: summary.overview,
+              keyPoints: summary.keyPoints,
+            },
+          });
+          await this.usage.record({
+            userId,
+            kind: 'SUMMARY',
+            model: summary.model,
+            inputUnits: translated.reduce(
+              (sum, s) => sum + (s.translatedText ?? s.sourceText).length,
+              0,
+            ),
+            outputUnits: summary.overview.length,
+            resourceType: 'VIDEO',
+            resourceId: videoId,
+          });
+        } catch (summaryErr) {
+          this.logger.warn(
+            `Auto-summary skipped for video ${videoId}: ${
+              summaryErr instanceof Error ? summaryErr.message : String(summaryErr)
+            }`,
+          );
+        }
+      }
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Unknown processing error';

@@ -27,7 +27,7 @@ export class SummariesService {
 
   async generate(
     segments: SummarySegment[],
-    context: { title: string; targetLanguage: string },
+    context: { title: string; targetLanguage: string; kind?: 'meeting' | 'video' },
   ): Promise<SummaryResult> {
     const model = this.config.get<string>('ai.translationModel');
     if (!model) {
@@ -44,20 +44,34 @@ export class SummariesService {
       .join('\n')
       .slice(0, 12_000);
 
-    const system =
-      'You are a meeting assistant. You summarize transcripts into an overview, key points, and action items. Always answer with valid JSON.';
+    const isVideo = context.kind === 'video';
+    const system = isVideo
+      ? 'You are a video content analyst. Summarize video transcripts into a clear overview of what the video is about and concise key points. Always answer with valid JSON.'
+      : 'You are a meeting assistant. You summarize transcripts into an overview, key points, and action items. Always answer with valid JSON.';
 
-    const prompt = [
-      `Meeting: ${context.title}`,
-      `Output language: ${context.targetLanguage}`,
-      '',
-      'Return a JSON object with this exact shape:',
-      '{ "overview": string, "keyPoints": string[], "actionItems": [{ "description": string, "owner"?: string }] }',
-      'If there are no action items, use an empty array.',
-      '',
-      'Transcript:',
-      transcript,
-    ].join('\n');
+    const prompt = isVideo
+      ? [
+          `Video: ${context.title}`,
+          `Output language: ${context.targetLanguage}`,
+          '',
+          'Return a JSON object with this exact shape:',
+          '{ "overview": string, "keyPoints": string[], "actionItems": [] }',
+          'Write "overview" as a concise 2-4 sentence summary explaining what the video talks about, and "keyPoints" as 3-6 main takeaways.',
+          '',
+          'Transcript:',
+          transcript,
+        ].join('\n')
+      : [
+          `Meeting: ${context.title}`,
+          `Output language: ${context.targetLanguage}`,
+          '',
+          'Return a JSON object with this exact shape:',
+          '{ "overview": string, "keyPoints": string[], "actionItems": [{ "description": string, "owner"?: string }] }',
+          'If there are no action items, use an empty array.',
+          '',
+          'Transcript:',
+          transcript,
+        ].join('\n');
 
     const content = await this.ai.complete(
       [

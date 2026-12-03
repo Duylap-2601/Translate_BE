@@ -7,11 +7,21 @@ export interface StoredFile {
   size: number;
 }
 
+export interface StorageStreamResult {
+  stream: NodeJS.ReadableStream;
+  contentLength?: number;
+  contentRange?: string;
+  totalSize?: number;
+  contentType?: string;
+}
+
 export interface StorageService {
   /** Persist bytes under a logical key (e.g. "videos/<user>/x.mp4"). */
   save(key: string, data: Buffer): Promise<StoredFile>;
   /** Read bytes back by key. */
   read(key: string): Promise<Buffer>;
+  /** Open a readable stream for media playback (supports HTTP byte Range). */
+  openStream?(key: string, rangeHeader?: string): Promise<StorageStreamResult>;
   /** Remove a key; must not throw if it is already gone. */
   remove(key: string): Promise<void>;
   /**

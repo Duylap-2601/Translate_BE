@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   DeleteObjectCommand,
@@ -9,7 +9,13 @@ import {
 import { createHash } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import type { StorageService, StoredFile } from './storage.interface.js';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
+import type {
+  StorageService,
+  StorageStreamResult,
+  StoredFile,
+} from './storage.interface.js';
 
 /**
  * Stores files in any S3-compatible bucket (AWS S3, Cloudflare R2, MinIO,
@@ -61,6 +67,47 @@ export class S3StorageDriver implements StorageService {
     );
     const bytes = await response.Body!.transformToByteArray();
     return Buffer.from(bytes);
+  }
+
+  async openStream(
+    key: string,
+    rangeHeader?: string,
+  ): Promise<StorageStreamResult> {
+    try {
+      const response = await this.client.send(
+        new GetObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          ...(rangeHeader ? { Range: rangeHeader } : {}),
+        }),
+      );
+      const body = response.Body;
+      if (!body) {
+        throw new NotFoundException('Video file is empty or missing in S3');
+      }
+
+      const stream: NodeJS.ReadableStream =
+        typeof (body as { pipe?: unknown }).pipe === 'function'
+          ? (body as unknown as NodeJS.ReadableStream)
+          : Readable.fromWeb(
+              body.transformToWebStream() as unknown as NodeWebReadableStream,
+            );
+
+      return {
+        stream,
+        contentLength: response.ContentLength,
+        contentRange: response.ContentRange,
+        contentType: response.ContentType,
+      };
+    } catch (error) {
+      const name = (error as { name?: string })?.name;
+      const status = (error as { $metadata?: { httpStatusCode?: number } })
+        ?.$metadata?.httpStatusCode;
+      if (name === 'NoSuchKey' || status === 404) {
+        throw new NotFoundException('Video file not found in S3 storage');
+      }
+      throw error;
+    }
   }
 
   async remove(key: string): Promise<void> {

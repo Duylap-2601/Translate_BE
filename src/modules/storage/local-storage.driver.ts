@@ -1,8 +1,40 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { readFile, mkdir, rm, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { readFile, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import type { StorageService, StoredFile } from './storage.interface.js';
+import type {
+  StorageService,
+  StorageStreamResult,
+  StoredFile,
+} from './storage.interface.js';
+
+function parseByteRange(
+  rangeHeader: string | undefined,
+  totalSize: number,
+): { start: number; end: number } | null {
+  if (!rangeHeader || !rangeHeader.startsWith('bytes=')) {
+    return null;
+  }
+  const [rawStart, rawEnd] = rangeHeader.slice(6).split(',')[0]!.split('-');
+  if (!rawStart && !rawEnd) return null;
+
+  if (!rawStart && rawEnd) {
+    const suffix = Number.parseInt(rawEnd, 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) return null;
+    const start = Math.max(0, totalSize - suffix);
+    return { start, end: totalSize - 1 };
+  }
+
+  const start = Number.parseInt(rawStart ?? '', 10);
+  if (!Number.isFinite(start) || start < 0 || start >= totalSize) return null;
+
+  const parsedEnd = rawEnd ? Number.parseInt(rawEnd, 10) : totalSize - 1;
+  const end = Number.isFinite(parsedEnd)
+    ? Math.min(parsedEnd, totalSize - 1)
+    : totalSize - 1;
+  return start <= end ? { start, end } : null;
+}
 
 /** Stores files on the local filesystem (dev / single-VM deployment). */
 @Injectable()
@@ -27,6 +59,39 @@ export class LocalStorageDriver implements StorageService {
 
   async read(key: string): Promise<Buffer> {
     return readFile(this.resolvePath(key));
+  }
+
+  async openStream(
+    key: string,
+    rangeHeader?: string,
+  ): Promise<StorageStreamResult> {
+    const filePath = this.resolvePath(key);
+    let info;
+    try {
+      info = await stat(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new NotFoundException('Video file not found in storage');
+      }
+      throw error;
+    }
+
+    const totalSize = info.size;
+    const range = parseByteRange(rangeHeader, totalSize);
+    if (range) {
+      return {
+        stream: createReadStream(filePath, { start: range.start, end: range.end }),
+        contentLength: range.end - range.start + 1,
+        contentRange: `bytes ${range.start}-${range.end}/${totalSize}`,
+        totalSize,
+      };
+    }
+
+    return {
+      stream: createReadStream(filePath),
+      contentLength: totalSize,
+      totalSize,
+    };
   }
 
   async remove(key: string): Promise<void> {
