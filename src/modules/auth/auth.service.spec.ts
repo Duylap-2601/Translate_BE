@@ -138,3 +138,27 @@ describe('AuthService.loginWithGoogle', () => {
     await expect(service.loginWithGoogle('bad')).rejects.toThrow(/invalid google/i);
   });
 });
+
+describe('AuthService.issueExtensionTokenForUser', () => {
+  it('signs a long-lived extension token for an authenticated user', async () => {
+    const jwt = makeJwt();
+    const service = new AuthService(
+      {} as PrismaService,
+      jwt,
+      makeConfig(undefined),
+      {} as GoogleAuthService,
+    );
+
+    const result = await service.issueExtensionTokenForUser({
+      sub: 'u1',
+      email: 'user@example.com',
+    });
+
+    expect(result.token).toBe('signed-token');
+    expect(result.expiresIn).toBe('secret');
+    expect(jwt.signAsync).toHaveBeenCalledWith(
+      { sub: 'u1', email: 'user@example.com' },
+      expect.objectContaining({ secret: 'secret' }),
+    );
+  });
+});

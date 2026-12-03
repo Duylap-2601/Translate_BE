@@ -99,9 +99,19 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
+    return this.issueExtensionTokenForUser({ sub: user.id, email: user.email });
+  }
+
+  /**
+   * Issue a long-lived extension token for an already-authenticated user
+   * (used to sync web sessions, including Google Sign-In, to the extension).
+   */
+  async issueExtensionTokenForUser(
+    payload: JwtPayload,
+  ): Promise<{ token: string; expiresIn: string }> {
     const expiresIn = this.config.get<string>('jwt.extensionExpiresIn') ?? '30d';
     const token = await this.jwt.signAsync(
-      { sub: user.id, email: user.email },
+      { sub: payload.sub, email: payload.email },
       {
         secret: this.config.get<string>('jwt.accessSecret'),
         expiresIn: expiresIn as JwtSignOptions['expiresIn'],
