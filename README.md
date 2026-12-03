@@ -226,9 +226,9 @@ PostgreSQL (**Neon** via `DATABASE_URL`) + local Docker **Redis** + **API** +
 docker compose -f compose.prod.yaml --env-file .env up -d --build
 ```
 
-`api` automatically runs `prisma migrate deploy` on startup. Full step-by-step
-Oracle VM setup (firewall ports 80/443, Neon, Cloudflare Pages/Vercel, extension)
-is in [../DEPLOY_ORACLE.md](../DEPLOY_ORACLE.md).
+`api` automatically runs `prisma migrate deploy` on startup. Step-by-step deploy guides:
+- Render + Neon + Redis Cloud (no credit card): [DEPLOY_RENDER.md](./DEPLOY_RENDER.md)
+- Oracle Cloud Always Free + Neon + Docker Redis: [DEPLOY_ORACLE.md](./DEPLOY_ORACLE.md)
 
 ## Google Sign-In
 
