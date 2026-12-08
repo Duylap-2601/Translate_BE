@@ -15,6 +15,21 @@ export interface StorageStreamResult {
   contentType?: string;
 }
 
+export interface MultipartUploadPartUrl {
+  url: string;
+  partNumber: number;
+}
+
+export interface MultipartUploadedPart {
+  partNumber: number;
+  etag: string;
+}
+
+export interface StoredObjectHead {
+  size: number;
+  contentType?: string;
+}
+
 export interface StorageService {
   /** Persist bytes under a logical key (e.g. "videos/<user>/x.mp4"). */
   save(key: string, data: Buffer): Promise<StoredFile>;
@@ -37,4 +52,35 @@ export interface StorageService {
    * the downloaded temp copy. Call this in a finally block after processing.
    */
   releaseLocalPath(key: string): Promise<void>;
+
+  // --- Optional S3-style capabilities (direct-to-bucket uploads) ---
+
+  /**
+   * Start a multipart upload for a key. Drivers that cannot upload directly
+   * from a browser omit this and the API keeps the multipart `POST /videos`
+   * fallback.
+   */
+  createMultipartUpload?(key: string, contentType?: string): Promise<{ uploadId: string }>;
+  /** Presign a single `PUT` for one part of an in-progress multipart upload. */
+  presignUploadPart?(
+    key: string,
+    uploadId: string,
+    partNumber: number,
+    expiresInSeconds?: number,
+  ): Promise<string>;
+  /** Finish a multipart upload from the ETags the browser collected. */
+  completeMultipartUpload?(
+    key: string,
+    uploadId: string,
+    parts: MultipartUploadedPart[],
+  ): Promise<void>;
+  /** Abort an in-progress multipart upload and discard its parts. */
+  abortMultipartUpload?(key: string, uploadId: string): Promise<void>;
+  /** Object metadata, or null when the key does not exist. */
+  headObject?(key: string): Promise<StoredObjectHead | null>;
+  /**
+   * Short-lived URL an external process (ffmpeg/ffprobe) or the browser can
+   * read without proxying bytes through the API.
+   */
+  presignGet?(key: string, expiresInSeconds?: number): Promise<string>;
 }

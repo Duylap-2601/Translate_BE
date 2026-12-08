@@ -24,9 +24,17 @@ import { UsageModule } from './modules/usage/usage.module.js';
 import { AiModule } from './providers/ai/ai.module.js';
 import { QueueModule } from './queue/queue.module.js';
 import { RealtimeModule } from './realtime/realtime.module.js';
+import { createObserveModule } from '@nestjs/observe';
+
+export const { ObserveModule, ObserveInstrument } = createObserveModule();
 
 @Module({
   imports: [
+    ObserveModule.forRoot({
+      appKey: process.env.OBSERVE_APP_KEY,
+      appSecret: process.env.OBSERVE_APP_SECRET,
+      serviceId: 'linguaflow-api',
+    }),
     ConfigModule.forRoot({
       isGlobal: true,
       cache: true,

@@ -20,6 +20,7 @@ import {
 import { UsageService } from '../../modules/usage/usage.service.js';
 import type { JwtPayload } from '../../modules/auth/auth.service.js';
 import { ChunkLimiter } from '../chunk-limiter.js';
+import type { ProcessingStage } from '../../queue/processing-stage.js';
 import {
   DeepgramStreamService,
   type DeepgramStreamSession,
@@ -31,6 +32,7 @@ interface AuthenticatedSocket extends Socket {
     userId?: string;
     email?: string;
     meetingId?: string;
+    videoId?: string;
   };
 }
 
@@ -64,10 +66,16 @@ interface ActiveStreamEntry {
   session: DeepgramStreamSession;
   translateChain: Promise<void>;
   finalizedUtterances: Set<string>;
+  /** Last finalized source lines, used as translation context. */
+  recentLines: string[];
   speculative: SpeculativeState;
 }
 
 const MAX_CHUNK_BYTES = 10 * 1024 * 1024;
+const MAX_RECENT_LINES = 5;
+const CONTEXT_LINES = 3;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 @WebSocketGateway({
   namespace: '/realtime',
@@ -130,14 +138,37 @@ export class RealtimeGateway
     if (client.data.meetingId) {
       void client.leave(this.room('meeting', client.data.meetingId));
     }
+    if (client.data.videoId) {
+      void client.leave(this.room('video', client.data.videoId));
+    }
     this.logger.log(`Socket disconnected: ${client.id}`);
   }
 
   emitProcessingProgress(
     room: string,
-    payload: { jobId: string; progress: number; resourceId: string },
+    payload: {
+      resourceId: string;
+      jobId: string;
+      progress: number;
+      stage: ProcessingStage;
+      status: 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+    },
   ): void {
-    this.server.to(room).emit('processing:progress', payload);
+    // The BullMQ worker container runs `createApplicationContext` and never
+    // binds a Socket.IO server, so `this.server` is undefined there. Emission is
+    // best-effort: delivery never affects the pipeline's outcome.
+    if (!this.server) {
+      return;
+    }
+    try {
+      this.server.to(room).emit('processing:progress', payload);
+    } catch (error) {
+      this.logger.warn(
+        `Failed to emit processing:progress for ${payload.resourceId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   emitMeetingStatus(meetingId: string, payload: { status: string }): void {
@@ -178,6 +209,65 @@ export class RealtimeGateway
     client.data.meetingId = undefined;
   }
 
+  /** Client asks to follow a video's processing progress; ownership is verified. */
+  @SubscribeMessage('video:join')
+  async handleJoinVideo(
+    client: AuthenticatedSocket,
+    payload: { videoId: string },
+  ): Promise<void> {
+    const userId = client.data.userId;
+    if (!userId) {
+      return;
+    }
+
+    if (!this.isUuid(payload?.videoId)) {
+      client.emit('video:error', { message: 'Video not found' });
+      return;
+    }
+
+    // BR-005: a repeated join for the already-followed video is a no-op.
+    if (client.data.videoId === payload.videoId) {
+      client.emit('video:joined', { videoId: payload.videoId });
+      return;
+    }
+
+    const video = await this.prisma.video.findFirst({
+      where: { id: payload.videoId, userId },
+      select: { id: true },
+    });
+    if (!video) {
+      client.emit('video:error', { message: 'Video not found' });
+      return;
+    }
+
+    // Following a different video: stop following the previous one so a later
+    // `video:leave` for it is not silently ignored.
+    if (client.data.videoId) {
+      const previousVideoId = client.data.videoId;
+      client.data.videoId = undefined;
+      await client.leave(this.room('video', previousVideoId));
+    }
+
+    client.data.videoId = video.id;
+    await client.join(this.room('video', video.id));
+    client.emit('video:joined', { videoId: video.id });
+  }
+
+  @SubscribeMessage('video:leave')
+  handleLeaveVideo(
+    client: AuthenticatedSocket,
+    payload: { videoId: string },
+  ): void {
+    if (client.data.videoId && client.data.videoId === payload?.videoId) {
+      void client.leave(this.room('video', payload.videoId));
+      client.data.videoId = undefined;
+    }
+  }
+
+  private isUuid(value: unknown): value is string {
+    return typeof value === 'string' && UUID_PATTERN.test(value);
+  }
+
   /**
    * Start a low-latency Deepgram live WebSocket STT stream for a meeting.
    * Clients stream 16kHz mono linear16 PCM via `meeting:pcm-chunk`.
@@ -215,6 +305,7 @@ export class RealtimeGateway
       translateChain: Promise.resolve(),
       session: null as unknown as DeepgramStreamSession,
       finalizedUtterances: new Set<string>(),
+      recentLines: [],
       speculative: {
         utteranceId: '',
         lastWords: 0,
@@ -280,6 +371,7 @@ export class RealtimeGateway
                     });
                   }
                 },
+                { previousLines: entry.recentLines.slice(-CONTEXT_LINES) },
               )
               .catch(() => {
                 // Speculative translation failures are silent; final pass handles errors.
@@ -306,6 +398,15 @@ export class RealtimeGateway
 
           // Start translation immediately in parallel with previous utterances;
           // only the DB insert + emit order is serialized via translateChain.
+          const previousLines = entry.recentLines.slice(-CONTEXT_LINES);
+          entry.recentLines.push(sourceText.slice(0, 500));
+          if (entry.recentLines.length > MAX_RECENT_LINES) {
+            entry.recentLines.splice(
+              0,
+              entry.recentLines.length - MAX_RECENT_LINES,
+            );
+          }
+
           const translationPromise = this.translation.translateLineStream(
             sourceText,
             meeting.targetLanguage,
@@ -318,6 +419,7 @@ export class RealtimeGateway
                 translatedText: delta,
               });
             },
+            { previousLines },
           );
 
           entry.translateChain = entry.translateChain
@@ -509,10 +611,24 @@ export class RealtimeGateway
           endMs: lastEndMs,
         });
 
+        // Previous finalized lines give the translator pronoun/tense continuity
+        // without adding an LLM call. Indexed by (meetingId, startMs).
+        const recentSegments = await this.prisma.transcriptSegment.findMany({
+          where: { meetingId: payload.meetingId, status: 'FINAL' },
+          orderBy: { startMs: 'desc' },
+          take: CONTEXT_LINES,
+          select: { sourceText: true },
+        });
+
         const translatedSegments = await this.translation.translateSegments(
           subtitleSegments,
           meeting.targetLanguage,
           transcription.detectedLanguage ?? meeting.sourceLanguage ?? undefined,
+          {
+            previousLines: recentSegments
+              .map((segment) => segment.sourceText)
+              .reverse(),
+          },
         );
 
         const detectedOrMeetingSource =

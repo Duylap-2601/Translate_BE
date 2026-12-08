@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { AppModule } from './app.module.js';
+import { AppModule, ObserveInstrument } from './app.module.js';
 
 /**
  * Standalone worker process. Runs the BullMQ processors (video processing,
@@ -12,6 +12,7 @@ async function bootstrap() {
   const logger = new Logger('Worker');
   const app = await NestFactory.createApplicationContext(AppModule, {
     logger: ['error', 'warn', 'log'],
+    instrument: ObserveInstrument,
   });
 
   logger.log('Worker started — consuming BullMQ queues');

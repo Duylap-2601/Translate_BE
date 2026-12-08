@@ -53,6 +53,7 @@ export interface AppConfig {
     uploadDir: string;
     maxVideoSizeMb: number;
     maxAudioSizeMb: number;
+    multipartPartSizeMb: number;
   };
   s3: {
     endpoint?: string;
@@ -61,6 +62,7 @@ export interface AppConfig {
     accessKey?: string;
     secretKey?: string;
     forcePathStyle: boolean;
+    presignExpiresSeconds: number;
   };
 }
 
@@ -136,6 +138,7 @@ export default (): AppConfig => {
       uploadDir: env.UPLOAD_DIR,
       maxVideoSizeMb: env.MAX_VIDEO_SIZE_MB,
       maxAudioSizeMb: env.MAX_AUDIO_SIZE_MB,
+      multipartPartSizeMb: env.S3_MULTIPART_PART_SIZE_MB,
     },
     s3: {
       endpoint: env.S3_ENDPOINT || undefined,
@@ -144,6 +147,7 @@ export default (): AppConfig => {
       accessKey: env.S3_ACCESS_KEY || undefined,
       secretKey: env.S3_SECRET_KEY || undefined,
       forcePathStyle: env.S3_FORCE_PATH_STYLE ?? Boolean(env.S3_ENDPOINT),
+      presignExpiresSeconds: env.S3_PRESIGN_EXPIRES_SECONDS,
     },
   };
 };

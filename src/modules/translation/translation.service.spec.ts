@@ -129,4 +129,53 @@ describe('TranslationService', () => {
     expect(result).toBe('Xin chào');
     expect(partials).toEqual(['Xin', 'Xin chào']);
   });
+
+  it('injects topic, previous lines and glossary into the prompt (TC-008)', async () => {
+    const complete = vi.fn().mockResolvedValue('["Xin chào"]');
+    const ai = { complete } as unknown as AiProvider;
+    const service = new TranslationService(ai, makeConfig());
+
+    await service.translateSegments(
+      [{ sourceText: 'Hello there' }, { sourceText: 'working memory' }],
+      'vi',
+      'en',
+      {
+        topicContext: 'cognitive science lecture',
+        previousLines: ['We discussed attention.'],
+        glossary: [{ source: 'working memory', target: 'trí nhớ làm việc' }],
+      },
+    );
+
+    const messages = complete.mock.calls[0]?.[0] as Array<{
+      role: string;
+      content: string;
+    }>;
+    const system = messages[0]!.content;
+    const user = messages[1]!.content;
+
+    expect(system).toContain('never word by word');
+    expect(user).toContain('cognitive science lecture');
+    expect(user).toContain('Previous lines');
+    expect(user).toContain('We discussed attention.');
+    expect(user).toContain('working memory => trí nhớ làm việc');
+  });
+
+  it('omits the context block when no context is given (TC-008)', async () => {
+    const complete = vi.fn().mockResolvedValue('["Xin chào"]');
+    const ai = { complete } as unknown as AiProvider;
+    const service = new TranslationService(ai, makeConfig());
+
+    await service.translateSegments(
+      [{ sourceText: 'Hello' }, { sourceText: 'Goodbye' }],
+      'vi',
+      'en',
+    );
+
+    const messages = complete.mock.calls[0]?.[0] as Array<{
+      role: string;
+      content: string;
+    }>;
+    expect(messages[1]!.content).not.toContain('Glossary');
+    expect(messages[1]!.content).not.toContain('Previous lines');
+  });
 });

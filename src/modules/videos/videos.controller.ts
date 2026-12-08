@@ -40,6 +40,12 @@ import type { JwtPayload } from '../auth/auth.service.js';
 import { VideosService, type VideoDetail } from './videos.service.js';
 import { CreateVideoDto } from './dto/create-video.dto.js';
 import { ListVideosQueryDto } from './dto/list-videos-query.dto.js';
+import {
+  AbortMultipartUploadDto,
+  CompleteMultipartUploadDto,
+  InitMultipartUploadDto,
+  PresignUploadPartDto,
+} from './dto/multipart-upload.dto.js';
 
 @ApiTags('videos')
 @ApiBearerAuth()
@@ -83,6 +89,57 @@ export class VideosController {
     @Body() dto: CreateVideoDto,
   ): Promise<VideoDetail> {
     return this.videosService.upload(user.id, file, dto);
+  }
+
+  @Get('uploads/config')
+  @ApiOperation({
+    summary: 'Direct-upload support and the configured media size limit',
+  })
+  getUploadConfig() {
+    return this.videosService.getUploadConfig();
+  }
+
+  @Post('uploads/init')
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @ApiOperation({
+    summary: 'Start a direct-to-bucket multipart upload (S3/R2)',
+  })
+  initMultipartUpload(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: InitMultipartUploadDto,
+  ) {
+    return this.videosService.initMultipartUpload(user.id, dto);
+  }
+
+  @Post('uploads/presign-part')
+  @Throttle({ default: { limit: 600, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Presign one PUT URL for a multipart part' })
+  presignUploadPart(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: PresignUploadPartDto,
+  ) {
+    return this.videosService.presignUploadPart(user.id, dto);
+  }
+
+  @Post('uploads/complete')
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @ApiOperation({
+    summary: 'Complete a multipart upload and queue the video',
+  })
+  completeMultipartUpload(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: CompleteMultipartUploadDto,
+  ): Promise<VideoDetail> {
+    return this.videosService.completeMultipartUpload(user.id, dto);
+  }
+
+  @Post('uploads/abort')
+  @ApiOperation({ summary: 'Abort a multipart upload and discard its parts' })
+  abortMultipartUpload(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: AbortMultipartUploadDto,
+  ) {
+    return this.videosService.abortMultipartUpload(user.id, dto);
   }
 
   @Get()
@@ -164,6 +221,12 @@ export class VideosController {
       videoId,
       req.headers.range,
     );
+
+    if ('redirectUrl' in result) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(HttpStatus.FOUND, result.redirectUrl);
+      return;
+    }
 
     res.status(
       result.contentRange ? HttpStatus.PARTIAL_CONTENT : HttpStatus.OK,

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
   Logger,
@@ -10,7 +11,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
 import { readFile, rm } from 'node:fs/promises';
-import { extname, join } from 'node:path';
+import { basename, extname, join } from 'node:path';
 import { Readable } from 'node:stream';
 
 import { PrismaService } from '../../database/prisma.service.js';
@@ -23,9 +24,21 @@ import { MediaService } from '../media/media.service.js';
 import { SummariesService } from '../summaries/summaries.service.js';
 import { UsageService } from '../usage/usage.service.js';
 import { QueueService } from '../../queue/queue.service.js';
+import {
+  deriveProcessingStage,
+  sanitizeErrorMessage,
+  type ProcessingErrorCode,
+  type ProcessingStage,
+} from '../../queue/processing-stage.js';
 
 import type { CreateVideoDto } from './dto/create-video.dto.js';
 import type { ListVideosQueryDto } from './dto/list-videos-query.dto.js';
+import type {
+  AbortMultipartUploadDto,
+  CompleteMultipartUploadDto,
+  InitMultipartUploadDto,
+  PresignUploadPartDto,
+} from './dto/multipart-upload.dto.js';
 
 const ALLOWED_EXTENSIONS = [
   '.mp4',
@@ -60,6 +73,17 @@ const VIDEO_MIME_TYPES: Record<string, string> = {
   '.m4a': 'audio/mp4',
 };
 
+const BYTES_PER_MB = 1024 * 1024;
+
+type MultipartStorage = StorageService & {
+  createMultipartUpload: NonNullable<StorageService['createMultipartUpload']>;
+  presignUploadPart: NonNullable<StorageService['presignUploadPart']>;
+  completeMultipartUpload: NonNullable<StorageService['completeMultipartUpload']>;
+  abortMultipartUpload: NonNullable<StorageService['abortMultipartUpload']>;
+  headObject: NonNullable<StorageService['headObject']>;
+  presignGet: NonNullable<StorageService['presignGet']>;
+};
+
 export interface VideoSummaryView {
   id: string;
   videoId: string;
@@ -81,7 +105,11 @@ export interface VideoDetail {
   errorMessage: string | null;
   voiceStatus: string | null;
   voiceAudioKey: string | null;
-  progress?: number | null;
+  progress: number | null;
+  stage: ProcessingStage | null;
+  jobStatus: 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | null;
+  errorCode: ProcessingErrorCode | null;
+  progressUpdatedAt: string | null;
   createdAt: Date;
   updatedAt: Date;
   segments?: VideoSegmentView[];
@@ -100,7 +128,6 @@ type VideoRow = {
   errorMessage: string | null;
   voiceStatus: string | null;
   voiceAudioKey: string | null;
-  progress?: number | null;
   createdAt: Date;
   updatedAt: Date;
   segments?: VideoSegmentView[];
@@ -114,12 +141,21 @@ type VideoRow = {
   } | null;
 };
 
+type ProcessingJobSummary = {
+  progress: number;
+  status: 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+  errorCode: string | null;
+  updatedAt: Date;
+};
+
 @Injectable()
 export class VideosService {
   private readonly logger = new Logger(VideosService.name);
   private readonly maxVideoSizeMb: number;
   private readonly uploadDir: string;
   private readonly storageDriver: 'local' | 's3';
+  private readonly multipartPartSizeBytes: number;
+  private readonly presignExpiresSeconds: number;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -133,6 +169,10 @@ export class VideosService {
     this.maxVideoSizeMb = config.get<number>('storage.maxVideoSizeMb') ?? 500;
     this.uploadDir = config.get<string>('storage.uploadDir') ?? './uploads';
     this.storageDriver = config.get<'local' | 's3'>('storage.driver') ?? 'local';
+    this.multipartPartSizeBytes =
+      (config.get<number>('storage.multipartPartSizeMb') ?? 8) * BYTES_PER_MB;
+    this.presignExpiresSeconds =
+      config.get<number>('s3.presignExpiresSeconds') ?? 3600;
   }
 
   async upload(
@@ -185,36 +225,179 @@ export class VideosService {
     const title =
       dto.title?.trim() || this.stripExtension(file.originalname);
 
-    const video = await this.prisma.video.create({
-      data: {
-        userId,
-        title,
-        originalFileKey: videoKey,
-        durationMs: probe.durationMs || null,
-        fileSize: BigInt(file.size),
-        sourceLanguage:
-          dto.sourceLanguage && dto.sourceLanguage !== 'auto'
-            ? dto.sourceLanguage
-            : null,
-        targetLanguage: dto.targetLanguage,
-        status: 'QUEUED',
-      },
+    const { video, job } = await this.createQueuedVideo({
+      userId,
+      title,
+      videoKey,
+      sizeBytes: file.size,
+      durationMs: probe.durationMs,
+      sourceLanguage: dto.sourceLanguage,
+      targetLanguage: dto.targetLanguage,
     });
 
-    await this.prisma.processingJob.create({
-      data: {
-        userId,
-        resourceType: 'VIDEO',
-        resourceId: video.id,
-        jobType: 'VIDEO_PROCESSING',
-        status: 'QUEUED',
-      },
+    return this.toDetail(video, job);
+  }
+
+  /** Whether the configured driver can do browser direct-to-bucket uploads. */
+  getUploadConfig(): { directUpload: boolean; maxFileSizeMb: number } {
+    return {
+      directUpload: this.supportsMultipartUploads(),
+      maxFileSizeMb: this.maxVideoSizeMb,
+    };
+  }
+
+  /**
+   * Start a browser direct-to-bucket upload. The browser receives presigned
+   * part URLs and never streams the file through the API.
+   */
+  async initMultipartUpload(
+    userId: string,
+    dto: InitMultipartUploadDto,
+  ): Promise<{
+    key: string;
+    uploadId: string;
+    partSize: number;
+    expiresInSeconds: number;
+    maxFileSizeMb: number;
+  }> {
+    const storage = this.requireMultipartStorage();
+    const ext = extname(dto.filename).toLowerCase();
+    if (!ALLOWED_EXTENSIONS.includes(ext)) {
+      throw new BadRequestException(
+        `Unsupported file type "${ext}". Allowed: ${ALLOWED_EXTENSIONS.join(', ')}`,
+      );
+    }
+
+    const maxBytes = this.maxVideoSizeMb * BYTES_PER_MB;
+    if (dto.sizeBytes !== undefined && dto.sizeBytes > maxBytes) {
+      throw new PayloadTooLargeException(
+        `File exceeds the ${this.maxVideoSizeMb} MB limit`,
+      );
+    }
+
+    const key = `videos/${userId}/${randomUUID()}${ext}`;
+    const { uploadId } = await storage.createMultipartUpload(
+      key,
+      dto.contentType ?? VIDEO_MIME_TYPES[ext] ?? 'application/octet-stream',
+    );
+
+    return {
+      key,
+      uploadId,
+      partSize: this.multipartPartSizeBytes,
+      expiresInSeconds: this.presignExpiresSeconds,
+      maxFileSizeMb: this.maxVideoSizeMb,
+    };
+  }
+
+  async presignUploadPart(
+    userId: string,
+    dto: PresignUploadPartDto,
+  ): Promise<{ partNumber: number; url: string; expiresInSeconds: number }> {
+    const storage = this.requireMultipartStorage();
+    this.assertUploadKey(userId, dto.key);
+
+    const url = await storage.presignUploadPart(
+      dto.key,
+      dto.uploadId,
+      dto.partNumber,
+      this.presignExpiresSeconds,
+    );
+
+    return {
+      partNumber: dto.partNumber,
+      url,
+      expiresInSeconds: this.presignExpiresSeconds,
+    };
+  }
+
+  async completeMultipartUpload(
+    userId: string,
+    dto: CompleteMultipartUploadDto,
+  ): Promise<VideoDetail> {
+    const storage = this.requireMultipartStorage();
+    this.assertUploadKey(userId, dto.key);
+
+    const ext = extname(dto.key).toLowerCase();
+    if (!ALLOWED_EXTENSIONS.includes(ext)) {
+      await storage.abortMultipartUpload(dto.key, dto.uploadId).catch(() => undefined);
+      throw new BadRequestException(
+        `Unsupported file type "${ext}". Allowed: ${ALLOWED_EXTENSIONS.join(', ')}`,
+      );
+    }
+
+    try {
+      await storage.completeMultipartUpload(dto.key, dto.uploadId, dto.parts);
+    } catch (error) {
+      const name = (error as { name?: string })?.name;
+      this.logger.warn(
+        `Multipart completion failed for ${dto.key}: ${String(error)}`,
+      );
+      throw new BadRequestException(
+        name === 'NoSuchUpload'
+          ? 'Upload session is invalid or expired'
+          : 'Could not complete the upload. Retry or restart it.',
+      );
+    }
+
+    const head = await storage.headObject(dto.key);
+    if (!head) {
+      throw new BadRequestException('Uploaded object not found in storage');
+    }
+
+    const maxBytes = this.maxVideoSizeMb * BYTES_PER_MB;
+    if (head.size > maxBytes) {
+      await storage.remove(dto.key);
+      throw new PayloadTooLargeException(
+        `File exceeds the ${this.maxVideoSizeMb} MB limit`,
+      );
+    }
+
+    // Direct uploads bypass the multer validation path, so re-validate here:
+    // ffprobe a short-lived URL instead of downloading the whole object.
+    let probe;
+    try {
+      const url = await storage.presignGet(
+        dto.key,
+        this.presignExpiresSeconds,
+      );
+      probe = await this.media.probe(url);
+    } catch {
+      await storage.remove(dto.key);
+      throw new BadRequestException('File is not a valid media file');
+    }
+
+    if (!probe.hasAudio) {
+      await storage.remove(dto.key);
+      throw new BadRequestException('File has no audio track to transcribe');
+    }
+
+    const title = dto.title?.trim()
+      || (dto.filename
+        ? this.stripExtension(basename(dto.filename))
+        : 'Untitled video');
+
+    const { video, job } = await this.createQueuedVideo({
+      userId,
+      title,
+      videoKey: dto.key,
+      sizeBytes: head.size,
+      durationMs: probe.durationMs,
+      sourceLanguage: dto.sourceLanguage,
+      targetLanguage: dto.targetLanguage,
     });
 
-    await this.queue.enqueueVideoProcessing({ videoId: video.id, userId });
+    return this.toDetail(video, job);
+  }
 
-    this.logger.log(`Queued video ${video.id} for user ${userId}`);
-    return this.toDetail(video);
+  async abortMultipartUpload(
+    userId: string,
+    dto: AbortMultipartUploadDto,
+  ): Promise<{ aborted: true }> {
+    const storage = this.requireMultipartStorage();
+    this.assertUploadKey(userId, dto.key);
+    await storage.abortMultipartUpload(dto.key, dto.uploadId);
+    return { aborted: true };
   }
 
   async list(userId: string, query: ListVideosQueryDto) {
@@ -232,12 +415,54 @@ export class VideosService {
       this.prisma.video.count({ where }),
     ]);
 
+    const latestJobs = await this.findLatestJobs(items.map((item) => item.id));
+
     return {
-      items: items.map((item) => this.toDetail(item)),
+      items: items.map((item) => this.toDetail(item, latestJobs.get(item.id))),
       total,
       limit,
       offset,
     };
+  }
+
+  /**
+   * Load the newest ProcessingJob for the listed videos in one query so list
+   * rows expose the same job contract as the detail endpoint. Rows come back
+   * ordered by `createdAt desc`; the map keeps the first (newest) row per
+   * resource.
+   */
+  private async findLatestJobs(
+    videoIds: string[],
+  ): Promise<Map<string, ProcessingJobSummary>> {
+    const latest = new Map<string, ProcessingJobSummary>();
+    if (videoIds.length === 0) {
+      return latest;
+    }
+
+    const jobs = await this.prisma.processingJob.findMany({
+      where: { resourceType: 'VIDEO', resourceId: { in: videoIds } },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        resourceId: true,
+        progress: true,
+        status: true,
+        errorCode: true,
+        updatedAt: true,
+      },
+    });
+
+    for (const job of jobs) {
+      if (!latest.has(job.resourceId)) {
+        latest.set(job.resourceId, {
+          progress: job.progress,
+          status: job.status,
+          errorCode: job.errorCode,
+          updatedAt: job.updatedAt,
+        });
+      }
+    }
+
+    return latest;
   }
 
   async getById(userId: string, videoId: string): Promise<VideoDetail> {
@@ -264,14 +489,16 @@ export class VideosService {
       this.prisma.processingJob.findFirst({
         where: { resourceType: 'VIDEO', resourceId: videoId },
         orderBy: { createdAt: 'desc' },
-        select: { progress: true },
+        select: {
+          progress: true,
+          status: true,
+          errorCode: true,
+          updatedAt: true,
+        },
       }),
     ]);
 
-    return this.toDetail({
-      ...video,
-      progress: latestJob?.progress ?? null,
-    });
+    return this.toDetail(video, latestJob);
   }
 
   async retryProcessing(userId: string, videoId: string): Promise<VideoDetail> {
@@ -279,13 +506,29 @@ export class VideosService {
     if (video.status === 'COMPLETED') {
       return this.getById(userId, videoId);
     }
+    if (video.status !== 'FAILED') {
+      throw new ConflictException('Video is still processing');
+    }
 
-    await this.prisma.video.update({
-      where: { id: videoId },
+    // Atomic compare-and-set: only the request that flips FAILED → QUEUED may
+    // create a job, so two concurrent retries still produce exactly one run.
+    const updated = await this.prisma.video.updateMany({
+      where: { id: videoId, userId, status: 'FAILED' },
       data: { status: 'QUEUED', errorMessage: null },
     });
+    if (updated.count === 0) {
+      const current = await this.prisma.video.findFirst({
+        where: { id: videoId, userId },
+      });
+      this.logger.warn(
+        `Retry rejected for video ${videoId}: status is ${
+          current?.status ?? 'missing'
+        }`,
+      );
+      throw new ConflictException('Video is still processing');
+    }
 
-    await this.prisma.processingJob.create({
+    const job = await this.prisma.processingJob.create({
       data: {
         userId,
         resourceType: 'VIDEO',
@@ -296,7 +539,12 @@ export class VideosService {
       },
     });
 
-    await this.queue.enqueueVideoProcessing({ videoId, userId });
+    try {
+      await this.queue.enqueueVideoProcessing({ videoId, userId });
+    } catch (error) {
+      throw new Error(await this.markEnqueueFailure(videoId, job.id, error));
+    }
+
     this.logger.log(`Re-queued video ${videoId} for user ${userId}`);
     return this.getById(userId, videoId);
   }
@@ -356,10 +604,24 @@ export class VideosService {
     userId: string,
     videoId: string,
     rangeHeader?: string,
-  ): Promise<StorageStreamResult & { contentType: string }> {
+  ): Promise<
+    | { redirectUrl: string }
+    | (StorageStreamResult & { contentType: string })
+  > {
     const video = await this.assertOwnership(userId, videoId);
     const ext = extname(video.originalFileKey).toLowerCase();
     const fallbackMime = VIDEO_MIME_TYPES[ext] ?? 'video/mp4';
+
+    // Remote storage: hand the browser a short-lived URL so video bytes never
+    // flow through the API, and Range requests are served by the bucket.
+    if (typeof this.storage.presignGet === 'function') {
+      return {
+        redirectUrl: await this.storage.presignGet(
+          video.originalFileKey,
+          this.presignExpiresSeconds,
+        ),
+      };
+    }
 
     if (this.storage.openStream) {
       const result = await this.storage.openStream(
@@ -454,6 +716,115 @@ export class VideosService {
     };
   }
 
+  private async createQueuedVideo(input: {
+    userId: string;
+    title: string;
+    videoKey: string;
+    sizeBytes: number;
+    durationMs: number;
+    sourceLanguage?: string;
+    targetLanguage: string;
+  }): Promise<{ video: VideoRow; job: ProcessingJobSummary }> {
+    const video = await this.prisma.video.create({
+      data: {
+        userId: input.userId,
+        title: input.title,
+        originalFileKey: input.videoKey,
+        durationMs: input.durationMs || null,
+        fileSize: BigInt(input.sizeBytes),
+        sourceLanguage:
+          input.sourceLanguage && input.sourceLanguage !== 'auto'
+            ? input.sourceLanguage
+            : null,
+        targetLanguage: input.targetLanguage,
+        status: 'QUEUED',
+      },
+    });
+
+    const job = await this.prisma.processingJob.create({
+      data: {
+        userId: input.userId,
+        resourceType: 'VIDEO',
+        resourceId: video.id,
+        jobType: 'VIDEO_PROCESSING',
+        status: 'QUEUED',
+        progress: 0,
+      },
+    });
+
+    try {
+      await this.queue.enqueueVideoProcessing({
+        videoId: video.id,
+        userId: input.userId,
+      });
+    } catch (error) {
+      throw new Error(await this.markEnqueueFailure(video.id, job.id, error));
+    }
+
+    this.logger.log(
+      `Queued video ${video.id} for user ${input.userId} (${input.videoKey})`,
+    );
+    return { video, job };
+  }
+
+  /**
+   * BR-010: once the DB row exists, a queue failure is converted to FAILED with
+   * `UNKNOWN` so the response stays truthful and the user can retry. The raw
+   * queue error may carry a provider credential, so it is sanitized before it is
+   * persisted and rethrown (F1).
+   */
+  private async markEnqueueFailure(
+    videoId: string,
+    jobId: string,
+    error: unknown,
+  ): Promise<string> {
+    const errorMessage = sanitizeErrorMessage(
+      error instanceof Error ? error.message : String(error),
+    ).slice(0, 1000);
+    await this.prisma.processingJob.update({
+      where: { id: jobId },
+      data: { status: 'FAILED', errorCode: 'UNKNOWN', errorMessage },
+    });
+    await this.prisma.video.update({
+      where: { id: videoId },
+      data: { status: 'FAILED', errorMessage },
+    });
+    return errorMessage;
+  }
+
+  private supportsMultipartUploads(): boolean {
+    const storage = this.storage;
+    return (
+      typeof storage.createMultipartUpload === 'function' &&
+      typeof storage.presignUploadPart === 'function' &&
+      typeof storage.completeMultipartUpload === 'function' &&
+      typeof storage.abortMultipartUpload === 'function' &&
+      typeof storage.headObject === 'function' &&
+      typeof storage.presignGet === 'function'
+    );
+  }
+
+  private requireMultipartStorage(): MultipartStorage {
+    if (!this.supportsMultipartUploads()) {
+      throw new BadRequestException(
+        'Direct uploads are not available with the current storage driver',
+      );
+    }
+
+    return this.storage as MultipartStorage;
+  }
+
+  private assertUploadKey(userId: string, key: string): void {
+    const prefix = `videos/${userId}/`;
+    if (
+      !key.startsWith(prefix) ||
+      key.length === prefix.length ||
+      key.slice(prefix.length).includes('..')
+    ) {
+      throw new BadRequestException('Invalid upload key');
+    }
+  }
+
   private async assertOwnership(userId: string, videoId: string) {
     const video = await this.prisma.video.findFirst({
       where: { id: videoId, userId },
@@ -471,7 +842,10 @@ export class VideosService {
     return index > 0 ? filename.slice(0, index) : filename;
   }
 
-  private toDetail(video: VideoRow): VideoDetail {
+  private toDetail(
+    video: VideoRow,
+    job?: ProcessingJobSummary | null,
+  ): VideoDetail {
     return {
       id: video.id,
       userId: video.userId,
@@ -484,7 +858,11 @@ export class VideosService {
       errorMessage: video.errorMessage,
       voiceStatus: video.voiceStatus,
       voiceAudioKey: video.voiceAudioKey,
-      ...(video.progress !== undefined ? { progress: video.progress } : {}),
+      progress: job?.progress ?? null,
+      stage: job ? deriveProcessingStage(job.status, job.progress) : null,
+      jobStatus: job?.status ?? null,
+      errorCode: (job?.errorCode as ProcessingErrorCode | null) ?? null,
+      progressUpdatedAt: job ? job.updatedAt.toISOString() : null,
       createdAt: video.createdAt,
       updatedAt: video.updatedAt,
       segments: video.segments,

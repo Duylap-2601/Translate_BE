@@ -1,11 +1,17 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   S3Client,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, rm, stat } from 'node:fs/promises';
@@ -14,9 +20,11 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import type {
+  MultipartUploadedPart,
   StorageService,
   StorageStreamResult,
   StoredFile,
+  StoredObjectHead,
 } from './storage.interface.js';
 
 /**
@@ -145,5 +153,111 @@ export class S3StorageDriver implements StorageService {
 
   async releaseLocalPath(key: string): Promise<void> {
     await rm(dirname(this.cachePath(key)), { recursive: true, force: true });
+  }
+
+  async createMultipartUpload(
+    key: string,
+    contentType?: string,
+  ): Promise<{ uploadId: string }> {
+    const response = await this.client.send(
+      new CreateMultipartUploadCommand({
+        Bucket: this.bucket,
+        Key: key,
+        ...(contentType ? { ContentType: contentType } : {}),
+      }),
+    );
+
+    if (!response.UploadId) {
+      throw new Error(`S3 did not return an uploadId for ${key}`);
+    }
+
+    return { uploadId: response.UploadId };
+  }
+
+  async presignUploadPart(
+    key: string,
+    uploadId: string,
+    partNumber: number,
+    expiresInSeconds = 3600,
+  ): Promise<string> {
+    return getSignedUrl(
+      this.client,
+      new UploadPartCommand({
+        Bucket: this.bucket,
+        Key: key,
+        UploadId: uploadId,
+        PartNumber: partNumber,
+      }),
+      { expiresIn: expiresInSeconds },
+    );
+  }
+
+  async completeMultipartUpload(
+    key: string,
+    uploadId: string,
+    parts: MultipartUploadedPart[],
+  ): Promise<void> {
+    await this.client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: this.bucket,
+        Key: key,
+        UploadId: uploadId,
+        MultipartUpload: {
+          Parts: parts
+            .slice()
+            .sort((left, right) => left.partNumber - right.partNumber)
+            .map((part) => ({
+              ETag: part.etag,
+              PartNumber: part.partNumber,
+            })),
+        },
+      }),
+    );
+  }
+
+  async abortMultipartUpload(key: string, uploadId: string): Promise<void> {
+    try {
+      await this.client.send(
+        new AbortMultipartUploadCommand({
+          Bucket: this.bucket,
+          Key: key,
+          UploadId: uploadId,
+        }),
+      );
+    } catch (error) {
+      const name = (error as { name?: string })?.name;
+      if (name === 'NoSuchUpload') {
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async headObject(key: string): Promise<StoredObjectHead | null> {
+    try {
+      const response = await this.client.send(
+        new HeadObjectCommand({ Bucket: this.bucket, Key: key }),
+      );
+      return {
+        size: response.ContentLength ?? 0,
+        ...(response.ContentType ? { contentType: response.ContentType } : {}),
+      };
+    } catch (error) {
+      const name = (error as { name?: string })?.name;
+      const status = (error as { $metadata?: { httpStatusCode?: number } })
+        ?.$metadata?.httpStatusCode;
+      if (name === 'NotFound' || name === 'NoSuchKey' || status === 404) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async presignGet(key: string, expiresInSeconds = 3600): Promise<string> {
+    return getSignedUrl(
+      this.client,
+      new GetObjectCommand({ Bucket: this.bucket, Key: key }),
+      { expiresIn: expiresInSeconds },
+    );
   }
 }

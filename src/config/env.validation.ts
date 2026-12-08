@@ -57,7 +57,7 @@ const envSchema = z.object({
   OPENAI_TRANSLATION_MODEL: z.string().optional(),
 
   MAX_VIDEO_SIZE_MB: z.coerce.number().int().positive().default(500),
-  MAX_AUDIO_SIZE_MB: z.coerce.number().int().positive().default(100),
+  MAX_AUDIO_SIZE_MB: z.coerce.number().int().positive().default(20),
   UPLOAD_DIR: z.string().default('./uploads'),
 
   // Storage: local disk or any S3-compatible object store (R2, MinIO, B2, S3).
@@ -71,6 +71,15 @@ const envSchema = z.object({
     .string()
     .optional()
     .transform((value) => value === 'true'),
+  /** Size of each part in a browser direct-to-bucket upload (min 5 MB). */
+  S3_MULTIPART_PART_SIZE_MB: z.coerce.number().int().min(5).max(64).default(8),
+  /** TTL for presigned PUT/GET URLs, in seconds (S3 max is 604800). */
+  S3_PRESIGN_EXPIRES_SECONDS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(604800)
+    .default(3600),
 });
 
 export type Env = z.infer<typeof envSchema>;

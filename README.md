@@ -203,7 +203,16 @@ AI_API_KEY=gsk_...
 `STORAGE_DRIVER=local` writes to `UPLOAD_DIR` (default `./uploads`).
 `STORAGE_DRIVER=s3` uses any S3-compatible bucket (AWS S3, Cloudflare R2, MinIO,
 Backblaze B2) via `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`.
-Remote objects are downloaded to a temp path on demand so ffmpeg still works.
+
+On S3-compatible storage the browser uploads media directly to the bucket with an
+S3 multipart upload (the API only signs parts), playback redirects to a short-lived
+presigned URL, and ffprobe/ffmpeg read the object through one instead of downloading
+it. This requires bucket CORS: allow `GET`, `PUT`, `HEAD` from the web origin with
+`AllowedHeaders: *` and expose `ETag` (completion needs it). Add a lifecycle rule that
+aborts incomplete multipart uploads after a day or two. Tune the upload with
+`S3_MULTIPART_PART_SIZE_MB` (default 8) and the URL lifetime with
+`S3_PRESIGN_EXPIRES_SECONDS` (default 3600). `MAX_AUDIO_SIZE_MB` (default 20) splits
+long audio into STT-sized parts with the original timeline restored.
 
 Verify a driver before relying on it:
 ```powershell
