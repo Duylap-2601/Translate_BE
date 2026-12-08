@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { isTrustProxyValue } from '../common/trust-proxy.js';
+
 const envSchema = z.object({
   NODE_ENV: z
     .enum(['development', 'test', 'production'])
@@ -11,6 +13,16 @@ const envSchema = z.object({
   API_URL: z.string().url().default('http://localhost:3000'),
   WEB_URL: z.string().url().default('http://localhost:5173'),
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
+
+  // Express `trust proxy`: false (default) ignores X-Forwarded-For, a hop
+  // count trusts that many proxies, or an IP/CIDR (comma list) names them.
+  TRUST_PROXY: z
+    .string()
+    .optional()
+    .refine((value) => isTrustProxyValue(value), {
+      message:
+        'TRUST_PROXY must be false, true, a hop count, or an IP/CIDR (comma list)',
+    }),
 
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
 

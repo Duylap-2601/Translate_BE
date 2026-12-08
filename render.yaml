@@ -17,6 +17,8 @@ services:
         sync: false
       - key: CORS_ORIGIN
         sync: false
+      - key: TRUST_PROXY
+        value: "1"
       - key: JWT_ACCESS_SECRET
         generateValue: true
       - key: JWT_REFRESH_SECRET

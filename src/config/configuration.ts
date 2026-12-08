@@ -3,6 +3,7 @@ import {
   AI_PROVIDER_DEFAULTS,
   type AiProviderName,
 } from './ai-providers.js';
+import { parseTrustProxy } from '../common/trust-proxy.js';
 
 export interface AppConfig {
   env: Env;
@@ -12,6 +13,7 @@ export interface AppConfig {
     apiUrl: string;
     webUrl: string;
     corsOrigins: string[];
+    trustProxy: boolean | number | string;
   };
   database: {
     url: string;
@@ -87,6 +89,7 @@ export default (): AppConfig => {
       apiUrl: env.API_URL,
       webUrl: env.WEB_URL,
       corsOrigins: env.CORS_ORIGIN.split(',').map((origin) => origin.trim()),
+      trustProxy: parseTrustProxy(env.TRUST_PROXY),
     },
     database: {
       url: env.DATABASE_URL,

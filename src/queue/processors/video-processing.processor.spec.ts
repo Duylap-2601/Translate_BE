@@ -9,7 +9,7 @@ import type { TranscriptionService } from '../../modules/transcription/transcrip
 import type { TranslationService } from '../../modules/translation/translation.service.js';
 import type { StorageService } from '../../modules/storage/storage.interface.js';
 import type { UsageService } from '../../modules/usage/usage.service.js';
-import type { RealtimeGateway } from '../../realtime/gateways/realtime.gateway.js';
+import type { ProcessingProgressBus } from '../../realtime/processing-progress.bus.js';
 import type { ProcessingErrorCode } from '../processing-stage.js';
 
 function buildDeps() {
@@ -78,9 +78,9 @@ function buildDeps() {
     ]),
   } as unknown as TranslationService;
 
-  const realtime = {
-    emitProcessingProgress: vi.fn(),
-  } as unknown as RealtimeGateway;
+  const progress = {
+    publish: vi.fn().mockResolvedValue(undefined),
+  } as unknown as ProcessingProgressBus;
 
   const usage = {
     record: vi.fn().mockResolvedValue(undefined),
@@ -95,7 +95,7 @@ function buildDeps() {
           : undefined,
   } as unknown as ConfigService;
 
-  return { prisma, media, storage, transcription, translation, usage, realtime, config };
+  return { prisma, media, storage, transcription, translation, usage, progress, config };
 }
 
 type Deps = ReturnType<typeof buildDeps>;
@@ -114,7 +114,7 @@ function recordJob(
 }
 
 function emittedEvents(deps: Deps): Array<Record<string, unknown>> {
-  return (deps.realtime.emitProcessingProgress as unknown as Mock).mock.calls.map(
+  return (deps.progress.publish as unknown as Mock).mock.calls.map(
     (call) => call[1] as Record<string, unknown>,
   );
 }
@@ -144,7 +144,7 @@ describe('VideoProcessingProcessor', () => {
       deps.transcription,
       deps.translation,
       deps.usage,
-      deps.realtime,
+      deps.progress,
       deps.config,
     );
   });
@@ -175,7 +175,7 @@ describe('VideoProcessingProcessor', () => {
     // Audio cleaned up.
     expect(deps.media.removeDirectory).toHaveBeenCalled();
     // Progress reached 100.
-    expect(deps.realtime.emitProcessingProgress).toHaveBeenCalledWith(
+    expect(deps.progress.publish).toHaveBeenCalledWith(
       'video:v1',
       expect.objectContaining({ progress: 100 }),
     );
@@ -199,7 +199,7 @@ describe('VideoProcessingProcessor', () => {
       { resourceId: 'v1', jobId: 'job1', progress: 100, stage: 'completed', status: 'COMPLETED' },
     ]);
     expect(
-      (deps.realtime.emitProcessingProgress as unknown as Mock).mock.calls.every(
+      (deps.progress.publish as unknown as Mock).mock.calls.every(
         (call) => call[0] === 'video:v1',
       ),
     ).toBe(true);
@@ -569,10 +569,10 @@ describe('VideoProcessingProcessor', () => {
     expect(jobRowWrites(deps).some((w) => w.status === 'FAILED')).toBe(false);
   });
 
-  it('does not fail the job when emitProcessingProgress throws (BR-004)', async () => {
-    (deps.realtime.emitProcessingProgress as unknown as Mock).mockImplementation(() => {
-      throw new Error('no socket server');
-    });
+  it('does not fail the job when publish rejects (BR-004)', async () => {
+    (deps.progress.publish as unknown as Mock).mockRejectedValue(
+      new Error('redis down'),
+    );
 
     await expect(
       processor.process(

@@ -190,6 +190,7 @@ export class VideosController {
 
   @Public()
   @Get(':videoId/file')
+  @Throttle({ default: { limit: 600, ttl: 60_000 } })
   @ApiOperation({ summary: 'Stream the uploaded video file (supports HTTP Range)' })
   async getVideoFile(
     @Param('videoId', new ParseUUIDPipe()) videoId: string,
@@ -261,6 +262,7 @@ export class VideosController {
   }
 
   @Post(':videoId/retry')
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @ApiOperation({ summary: 'Retry processing for a failed or stalled video' })
   retry(
     @CurrentUser() user: AuthenticatedUser,

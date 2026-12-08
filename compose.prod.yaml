@@ -78,6 +78,8 @@ services:
         condition: service_healthy
     environment:
       <<: *app-env
+      # Caddy is the only hop in front of the API in this stack.
+      TRUST_PROXY: ${TRUST_PROXY:-1}
     volumes:
       - uploads_data:/data/uploads
     healthcheck:

@@ -29,6 +29,7 @@
     "prisma:deploy": "prisma migrate deploy",
     "storage:check": "node --env-file=.env dist/scripts/storage-check.js",
     "storage:check:dev": "tsx --env-file=.env src/scripts/storage-check.ts",
+    "it:pipeline": "tsx src/scripts/pipeline-integration.ts",
     "prisma:studio": "prisma studio",
     "prisma:seed": "prisma db seed"
   },

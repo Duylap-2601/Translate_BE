@@ -7,6 +7,7 @@ import configuration from './config/configuration.js';
 import { validateEnv } from './config/env.validation.js';
 import { DatabaseModule } from './database/database.module.js';
 import { GlobalJwtGuard } from './common/guards/global-jwt.guard.js';
+import { HttpThrottlerGuard } from './common/http-throttler.guard.js';
 
 import { AuthModule } from './modules/auth/auth.module.js';
 import { UsersModule } from './modules/users/users.module.js';
@@ -63,6 +64,14 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     {
       provide: APP_GUARD,
       useClass: GlobalJwtGuard,
+    },
+    // Rate limiting runs after authentication so overloaded clients, not
+    // shared deployment buckets, are throttled first. It is HTTP-only: global
+    // guards also run for WebSocket handlers, where the throttler has no
+    // per-client key.
+    {
+      provide: APP_GUARD,
+      useClass: HttpThrottlerGuard,
     },
   ],
 })

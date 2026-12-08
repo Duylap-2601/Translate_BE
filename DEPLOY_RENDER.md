@@ -58,6 +58,7 @@ git push -u origin feat/streaming-deepgram-groq
    | `NODE_ENV` | `production` |
    | `DATABASE_URL` | Chuỗi Neon Direct URL (`postgresql://...?sslmode=require`, không có `-pooler`) |
    | `REDIS_URL` | `redis://default:PASSWORD@redis-xxxx...:PORT` lấy ở Bước 1 |
+   | `TRUST_PROXY` | `1` (Render là edge 1 hop; nếu edge không ghi đè `X-Forwarded-For` thì đặt CIDR của proxy hoặc để `false`) |
    | `CORS_ORIGIN` | Tạm điền `http://localhost:5173` (xong Bước 4 quay lại sửa thành link Vercel) |
    | `JWT_ACCESS_SECRET` | Bấm **Generate** (hoặc nhập chuỗi ngẫu nhiên >= 16 ký tự) |
    | `JWT_REFRESH_SECRET` | Bấm **Generate** (hoặc nhập chuỗi ngẫu nhiên >= 16 ký tự) |

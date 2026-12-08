@@ -10,6 +10,14 @@ export function configureApp(app: INestApplication): void {
   const config = app.get(ConfigService);
   const allowedOrigins = config.get<string[]>('app.corsOrigins') ?? [];
 
+  // Default `false` ignores X-Forwarded-For so a client cannot spoof its
+  // address and mint throttling buckets. Deployments behind a known edge
+  // (Caddy/Render) set TRUST_PROXY to the hop count or the proxy CIDR so
+  // req.ip is the real client instead of the shared proxy address.
+  const trustProxy =
+    config.get<boolean | number | string>('app.trustProxy') ?? false;
+  app.getHttpAdapter().getInstance().set('trust proxy', trustProxy);
+
   app.setGlobalPrefix(API_PREFIX);
 
   app.enableCors({

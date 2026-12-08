@@ -18,7 +18,7 @@ import {
   type StorageService,
 } from '../../modules/storage/storage.interface.js';
 import { UsageService } from '../../modules/usage/usage.service.js';
-import { RealtimeGateway } from '../../realtime/gateways/realtime.gateway.js';
+import { ProcessingProgressBus } from '../../realtime/processing-progress.bus.js';
 import { QUEUE_NAMES, type VideoJobData } from '../queue.constants.js';
 import {
   deriveProcessingStage,
@@ -64,7 +64,7 @@ export class VideoProcessingProcessor extends WorkerHost {
     private readonly transcription: TranscriptionService,
     private readonly translation: TranslationService,
     private readonly usage: UsageService,
-    private readonly realtime: RealtimeGateway,
+    private readonly progress: ProcessingProgressBus,
     private readonly config: ConfigService,
     @Optional() private readonly summaries?: SummariesService,
   ) {
@@ -97,28 +97,21 @@ export class VideoProcessingProcessor extends WorkerHost {
     let currentStage: ProcessingStage = 'queued';
     let startedAtWritten = false;
 
-    // Emission is best-effort (BR-004): a process without a bound Socket.IO
-    // server, or an emit that throws, must never change the job's outcome.
+    // Publication is best-effort (BR-004): the bus fans the event out to
+    // whichever container holds the Socket.IO server and never rejects, so a
+    // process without one, or a Redis failure, must never change the outcome.
     const emitProgress = (
       progress: number,
       stage: ProcessingStage,
       status: 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED',
     ) => {
-      try {
-        this.realtime.emitProcessingProgress(room, {
-          resourceId: videoId,
-          jobId: jobRecord?.id ?? '',
-          progress,
-          stage,
-          status,
-        });
-      } catch (error) {
-        this.logger.warn(
-          `Failed to emit processing:progress for video ${videoId}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
+      void this.progress.publish(room, {
+        resourceId: videoId,
+        jobId: jobRecord?.id ?? '',
+        progress,
+        stage,
+        status,
+      });
     };
 
     const setProgress = async (
