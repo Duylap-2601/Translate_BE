@@ -21,6 +21,7 @@ import {
 } from './create-video.dto.js';
 
 export const MAX_UPLOAD_PARTS = 10_000;
+export const MAX_UPLOAD_ID_LENGTH = 2048;
 
 export class InitMultipartUploadDto {
   @ApiProperty({ example: 'lecture.mp4' })
@@ -50,7 +51,8 @@ export class PresignUploadPartDto {
 
   @ApiProperty()
   @IsString()
-  @MaxLength(200)
+  @MinLength(1)
+  @MaxLength(MAX_UPLOAD_ID_LENGTH)
   uploadId!: string;
 
   @ApiProperty({ minimum: 1, maximum: MAX_UPLOAD_PARTS })
@@ -82,7 +84,8 @@ export class CompleteMultipartUploadDto {
 
   @ApiProperty()
   @IsString()
-  @MaxLength(200)
+  @MinLength(1)
+  @MaxLength(MAX_UPLOAD_ID_LENGTH)
   uploadId!: string;
 
   @ApiProperty({ type: [UploadedPartDto] })
@@ -128,6 +131,7 @@ export class AbortMultipartUploadDto {
 
   @ApiProperty()
   @IsString()
-  @MaxLength(200)
+  @MinLength(1)
+  @MaxLength(MAX_UPLOAD_ID_LENGTH)
   uploadId!: string;
 }
