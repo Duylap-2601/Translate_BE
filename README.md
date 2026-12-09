@@ -169,7 +169,8 @@ All responses are wrapped as `{ "data": ... }`; errors return
 | `pnpm prisma:migrate`  | Create + apply a migration |
 | `pnpm prisma:studio`   | Open Prisma Studio         |
 | `pnpm start:worker`    | Standalone BullMQ worker (`dist/worker`) |
-| `pnpm storage:check`   | Test storage save/read/delete (S3/R2/local) |
+| `pnpm storage:check`   | Opt-in storage/R2 check (roundtrip, Range, presignGet + ffmpeg, multipart, CORS) |
+| `pnpm providers:check` | Opt-in live AI provider check (translation, summary, TTS, STT, Deepgram) |
 
 ## AI providers
 
@@ -195,7 +196,7 @@ clearly instead of silently doing nothing.
 ```env
 AI_PROVIDER=groq
 AI_API_KEY=gsk_...
-# models default to whisper-large-v3-turbo / llama-3.3-70b-versatile / playai-tts
+# models default to whisper-large-v3-turbo / openai/gpt-oss-20b / canopylabs/orpheus-v1-english
 ```
 
 ## Storage
@@ -214,14 +215,21 @@ aborts incomplete multipart uploads after a day or two. Tune the upload with
 `S3_PRESIGN_EXPIRES_SECONDS` (default 3600). `MAX_AUDIO_SIZE_MB` (default 20) splits
 long audio into STT-sized parts with the original timeline restored.
 
-Verify a driver before relying on it:
+Verify a driver before relying on it (uses `--env-file-if-exists=.env`, so it also works on Render Shell without a `.env` file on disk):
 ```powershell
-pnpm build && pnpm storage:check     # uses .env
+pnpm build && pnpm storage:check -- --require-s3
 # or during dev, no build needed:
-pnpm storage:check:dev
+pnpm storage:check:dev -- --require-s3 --full-multipart --require-cors --cors-origin=https://your-web-origin
 ```
-It does a save → read → compare → delete roundtrip and prints a hint if an
-S3/R2 setting is wrong.
+It runs isolated checks under `healthcheck/live-verify/<date>/<runId>/` (`save`, `saveFile`, `openStream` Range/404, `getLocalPath` cache cleanup, `presignGet` HTTP 200/206 + `ffprobe`/`ffmpeg`, multipart complete/abort, optional CORS `ETag` probe) and deletes all test artifacts in `finally`.
+
+Verify live AI providers (Groq/OpenAI/Gemini text/Deepgram) on demand:
+```powershell
+pnpm providers:check:dev
+# Targeted steps or strict requirements:
+pnpm providers:check:dev -- --only=translation,summary,stt
+pnpm providers:check:dev -- --require-tts --require-deepgram --audio=path/to/speech.mp3
+```
 
 ## Deploy (Oracle Cloud Always Free + Neon + Docker Redis)
 

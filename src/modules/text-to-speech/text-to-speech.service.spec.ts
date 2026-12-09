@@ -60,4 +60,28 @@ describe('TextToSpeechService', () => {
 
     await expect(service.synthesize('Hi')).rejects.toThrow(/TTS model/i);
   });
+
+  it('caps every chunk at <= 200 chars for Orpheus models even without punctuation', async () => {
+    const synthesizeSpeech = vi.fn().mockResolvedValue(Buffer.from([1]));
+    const ai = { synthesizeSpeech } as unknown as AiProvider;
+    const orpheusConfig = {
+      get: (key: string) =>
+        key === 'ai.ttsModel'
+          ? 'canopylabs/orpheus-v1-english'
+          : key === 'ai.ttsVoice'
+            ? 'troy'
+            : undefined,
+    } as unknown as ConfigService;
+
+    const service = new TextToSpeechService(ai, orpheusConfig);
+    const longUnpunctuated = Array.from({ length: 65 }, (_, i) => `word${i}`).join(' ');
+    await service.synthesize(longUnpunctuated);
+
+    expect(synthesizeSpeech.mock.calls.length).toBeGreaterThan(1);
+    for (const call of synthesizeSpeech.mock.calls) {
+      const part = call[0] as string;
+      expect(part.length).toBeLessThanOrEqual(200);
+      expect(part.length).toBeGreaterThan(0);
+    }
+  });
 });

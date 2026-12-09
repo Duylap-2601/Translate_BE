@@ -31,8 +31,8 @@ export const AI_PROVIDER_DEFAULTS: Record<AiProviderName, ProviderDefaults> = {
     baseUrl: 'https://api.groq.com/openai/v1',
     transcriptionModel: 'whisper-large-v3-turbo',
     translationModel: 'openai/gpt-oss-20b',
-    ttsModel: 'playai-tts',
-    ttsVoice: 'Fritz-PlayAI',
+    ttsModel: 'canopylabs/orpheus-v1-english',
+    ttsVoice: 'troy',
   },
   openrouter: {
     baseUrl: 'https://openrouter.ai/api/v1',

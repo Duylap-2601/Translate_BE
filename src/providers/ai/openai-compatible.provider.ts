@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { spawn } from 'node:child_process';
 import OpenAI from 'openai';
 
 import type {
@@ -29,6 +30,63 @@ function resolveReasoningEffort(
   options: CompleteOptions,
 ): CompleteOptions['reasoningEffort'] {
   return isReasoningModel(model) ? (options.reasoningEffort ?? 'low') : undefined;
+}
+
+function requiresWavSpeechFormat(model: string): boolean {
+  return model.toLowerCase().includes('orpheus');
+}
+
+function isRiffWavBuffer(buffer: Buffer): boolean {
+  return buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF';
+}
+
+function transcodeWavToMp3(wavBuffer: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', [
+      '-nostdin',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'wav',
+      '-i',
+      'pipe:0',
+      '-acodec',
+      'libmp3lame',
+      '-b:a',
+      '64k',
+      '-f',
+      'mp3',
+      'pipe:1',
+    ]);
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error('ffmpeg WAV-to-MP3 conversion timed out'));
+    }, 60_000);
+
+    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve(Buffer.concat(stdoutChunks));
+      } else {
+        const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+        reject(new Error(`ffmpeg exited with code ${code}: ${stderr}`));
+      }
+    });
+
+    child.stdin.on('error', () => {
+      /* ignore EPIPE if ffmpeg exits early; close handler reports the failure */
+    });
+    child.stdin.end(wavBuffer);
+  });
 }
 
 /**
@@ -200,14 +258,19 @@ export class OpenAiCompatibleProvider implements AiProvider {
     );
     const voice =
       options.voice ?? this.config.get<string>('ai.ttsVoice') ?? 'alloy';
+    const responseFormat = requiresWavSpeechFormat(model) ? 'wav' : 'mp3';
 
     const response = await client.audio.speech.create({
       model,
       voice: voice as 'alloy',
       input: text,
-      response_format: 'mp3',
+      response_format: responseFormat,
     });
 
-    return Buffer.from(await response.arrayBuffer());
+    const audio = Buffer.from(await response.arrayBuffer());
+    if (responseFormat === 'wav' && isRiffWavBuffer(audio)) {
+      return transcodeWavToMp3(audio);
+    }
+    return audio;
   }
 }

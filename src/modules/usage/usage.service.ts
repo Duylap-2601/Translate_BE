@@ -14,6 +14,8 @@ const PRICES: Record<string, { unit: 'token' | 'minute' | 'char'; usd: number }>
   // Groq (usually free tier; kept for reference)
   'whisper-large-v3-turbo': { unit: 'minute', usd: 0.0006 },
   'openai/gpt-oss-20b': { unit: 'token', usd: 0.0000006 },
+  'canopylabs/orpheus-v1-english': { unit: 'char', usd: 0 },
+  'canopylabs/orpheus-arabic-saudi': { unit: 'char', usd: 0 },
   'playai-tts': { unit: 'char', usd: 0 },
 };
 

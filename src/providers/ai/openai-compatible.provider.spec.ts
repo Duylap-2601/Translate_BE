@@ -13,6 +13,26 @@ function makeConfig(): ConfigService {
   } as unknown as ConfigService;
 }
 
+function makeTinyPcmWav(durationSamples = 1600): Buffer {
+  const sampleRate = 16_000;
+  const dataBytes = durationSamples * 2;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + dataBytes, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(dataBytes, 40);
+  return Buffer.concat([header, Buffer.alloc(dataBytes)]);
+}
+
 describe('OpenAiCompatibleProvider.reasoningEffort', () => {
   it('omits reasoning_effort for non-reasoning models like llama-3.1-8b-instant', async () => {
     const provider = new OpenAiCompatibleProvider(makeConfig());
@@ -51,5 +71,62 @@ describe('OpenAiCompatibleProvider.reasoningEffort', () => {
 
     const payload = create.mock.calls[0]?.[0] as Record<string, unknown>;
     expect(payload.reasoning_effort).toBe('low');
+  });
+});
+
+describe('OpenAiCompatibleProvider.synthesizeSpeech', () => {
+  it('requests wav for Groq Orpheus models and transcodes RIFF WAV to MP3', async () => {
+    const provider = new OpenAiCompatibleProvider(makeConfig());
+    const wavBytes = makeTinyPcmWav();
+    const speechCreate = vi.fn().mockResolvedValue({
+      arrayBuffer: async () =>
+        wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength),
+    });
+    (
+      provider as unknown as {
+        client: { audio: { speech: { create: typeof speechCreate } } };
+      }
+    ).client = { audio: { speech: { create: speechCreate } } };
+
+    const result = await provider.synthesizeSpeech('Hello team', {
+      model: 'canopylabs/orpheus-v1-english',
+      voice: 'troy',
+    });
+
+    expect(speechCreate).toHaveBeenCalledWith({
+      model: 'canopylabs/orpheus-v1-english',
+      voice: 'troy',
+      input: 'Hello team',
+      response_format: 'wav',
+    });
+    expect(result.length).toBeGreaterThan(0);
+    expect(result.subarray(0, 4).toString('ascii')).not.toBe('RIFF');
+  });
+
+  it('requests mp3 directly for standard models like tts-1', async () => {
+    const provider = new OpenAiCompatibleProvider(makeConfig());
+    const fakeMp3 = Buffer.from([0x49, 0x44, 0x33, 0x03]);
+    const speechCreate = vi.fn().mockResolvedValue({
+      arrayBuffer: async () =>
+        fakeMp3.buffer.slice(fakeMp3.byteOffset, fakeMp3.byteOffset + fakeMp3.byteLength),
+    });
+    (
+      provider as unknown as {
+        client: { audio: { speech: { create: typeof speechCreate } } };
+      }
+    ).client = { audio: { speech: { create: speechCreate } } };
+
+    const result = await provider.synthesizeSpeech('Hello team', {
+      model: 'tts-1',
+      voice: 'alloy',
+    });
+
+    expect(speechCreate).toHaveBeenCalledWith({
+      model: 'tts-1',
+      voice: 'alloy',
+      input: 'Hello team',
+      response_format: 'mp3',
+    });
+    expect(result).toEqual(fakeMp3);
   });
 });

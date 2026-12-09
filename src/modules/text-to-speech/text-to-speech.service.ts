@@ -3,7 +3,14 @@ import { ConfigService } from '@nestjs/config';
 
 import { AI_PROVIDER, type AiProvider } from '../../providers/ai/ai-provider.interface.js';
 
-const MAX_CHARS_PER_CHUNK = 3500;
+const DEFAULT_MAX_CHARS_PER_CHUNK = 3500;
+const ORPHEUS_MAX_CHARS_PER_CHUNK = 200;
+
+function maxCharsForModel(model: string): number {
+  return model.toLowerCase().includes('orpheus')
+    ? ORPHEUS_MAX_CHARS_PER_CHUNK
+    : DEFAULT_MAX_CHARS_PER_CHUNK;
+}
 
 @Injectable()
 export class TextToSpeechService {
@@ -14,25 +21,61 @@ export class TextToSpeechService {
     private readonly config: ConfigService,
   ) {}
 
-  /** Split long text into chunks that respect sentence boundaries. */
-  private chunk(text: string): string[] {
+  /** Split text into chunks under `maxChars`, preferring sentence and word boundaries. */
+  private chunk(text: string, maxChars: number): string[] {
     const trimmed = text.trim();
-    if (trimmed.length <= MAX_CHARS_PER_CHUNK) {
-      return trimmed ? [trimmed] : [];
+    if (!trimmed) {
+      return [];
+    }
+    if (trimmed.length <= maxChars) {
+      return [trimmed];
     }
 
     const chunks: string[] = [];
     let current = '';
 
-    for (const sentence of trimmed.split(/(?<=[.!?])\s+/)) {
-      if ((current + ' ' + sentence).trim().length > MAX_CHARS_PER_CHUNK) {
+    const pushPiece = (piece: string) => {
+      if (!piece) return;
+      if (piece.length > maxChars) {
         if (current) {
-          chunks.push(current.trim());
+          chunks.push(current);
+          current = '';
         }
-        current = sentence;
-      } else {
-        current = `${current} ${sentence}`.trim();
+        // Fallback word-split for long unpunctuated sentences.
+        for (const word of piece.split(/\s+/)) {
+          if (!word) continue;
+          if (word.length > maxChars) {
+            if (current) {
+              chunks.push(current);
+              current = '';
+            }
+            for (let i = 0; i < word.length; i += maxChars) {
+              chunks.push(word.slice(i, i + maxChars));
+            }
+            continue;
+          }
+          const next = current ? `${current} ${word}` : word;
+          if (next.length > maxChars) {
+            chunks.push(current);
+            current = word;
+          } else {
+            current = next;
+          }
+        }
+        return;
       }
+
+      const next = current ? `${current} ${piece}` : piece;
+      if (next.length > maxChars) {
+        if (current) chunks.push(current);
+        current = piece;
+      } else {
+        current = next;
+      }
+    };
+
+    for (const sentence of trimmed.split(/(?<=[.!?\n])\s+|\n+/)) {
+      pushPiece(sentence.trim());
     }
 
     if (current) {
@@ -54,7 +97,7 @@ export class TextToSpeechService {
       );
     }
     const resolvedVoice = voice ?? this.config.get<string>('ai.ttsVoice');
-    const chunks = this.chunk(text);
+    const chunks = this.chunk(text, maxCharsForModel(model));
 
     if (chunks.length === 0) {
       return { audio: Buffer.alloc(0), model, chars: 0 };
