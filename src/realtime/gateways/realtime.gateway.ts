@@ -27,6 +27,7 @@ import {
   type StreamMode,
 } from '../deepgram-stream.service.js';
 import { splitIntoSubtitleSegments } from '../segment-splitter.js';
+import { isQuotaError } from '../../providers/ai/quota-error.js';
 
 interface AuthenticatedSocket extends Socket {
   data: {
@@ -60,6 +61,12 @@ interface SpeculativeState {
   lastUnits: number;
   lastDispatchedAt: number;
   inFlight: boolean;
+  /** Earliest wall-clock time the next speculative pass may dispatch (BR-014). */
+  cooldownUntil: number;
+  /** Adaptive inter-dispatch gap; doubles on failure, recovers on success. */
+  penaltyMs: number;
+  /** Consecutive successful speculative passes since the last failure. */
+  successes: number;
 }
 
 interface ActiveStreamEntry {
@@ -78,6 +85,11 @@ interface ActiveStreamEntry {
 const MAX_CHUNK_BYTES = 10 * 1024 * 1024;
 const MAX_RECENT_LINES = 5;
 const CONTEXT_LINES = 3;
+// BR-014: speculative passes never retry; instead they back off per stream.
+const SPECULATIVE_BASE_COOLDOWN_MS = 300;
+const SPECULATIVE_MAX_COOLDOWN_MS = 1200;
+const SPECULATIVE_QUOTA_PAUSE_MS = 60_000;
+const SPECULATIVE_RECOVERY_SUCCESSES = 3;
 
 const CJK_UNIT_PATTERN =
   /[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/g;
@@ -351,6 +363,9 @@ export class RealtimeGateway
         lastUnits: 0,
         lastDispatchedAt: 0,
         inFlight: false,
+        cooldownUntil: 0,
+        penaltyMs: SPECULATIVE_BASE_COOLDOWN_MS,
+        successes: 0,
       },
     };
 
@@ -378,11 +393,18 @@ export class RealtimeGateway
             return;
           }
           if (entry.speculative.utteranceId !== utteranceId) {
+            // A new utterance resets the per-utterance trigger state, but the
+            // BR-014 backoff is stream-scoped: Deepgram rotates utterance ids on
+            // every flush, so the quota pause and penalty ladder must survive.
+            const previous = entry.speculative;
             entry.speculative = {
               utteranceId,
               lastUnits: 0,
               lastDispatchedAt: 0,
               inFlight: false,
+              cooldownUntil: previous.cooldownUntil,
+              penaltyMs: previous.penaltyMs,
+              successes: previous.successes,
             };
           }
           const units = countSpeechUnits(sourceText);
@@ -391,7 +413,8 @@ export class RealtimeGateway
             !entry.speculative.inFlight &&
             units >= 3 &&
             units - entry.speculative.lastUnits >= 2 &&
-            now - entry.speculative.lastDispatchedAt >= 300
+            now >= entry.speculative.cooldownUntil &&
+            now - entry.speculative.lastDispatchedAt >= entry.speculative.penaltyMs
           ) {
             entry.speculative.inFlight = true;
             entry.speculative.lastUnits = units;
@@ -418,8 +441,36 @@ export class RealtimeGateway
                 ),
                 { fast: true },
               )
-              .catch(() => {
-                // Speculative translation failures are silent; final pass handles errors.
+              .then(() => {
+                // BR-014: the backoff is stream-scoped, so a speculative pass
+                // that settles after the utterance rotated still counts as a
+                // success instead of being discarded.
+                entry.speculative.successes += 1;
+                if (
+                  entry.speculative.successes >= SPECULATIVE_RECOVERY_SUCCESSES
+                ) {
+                  entry.speculative.penaltyMs = SPECULATIVE_BASE_COOLDOWN_MS;
+                  entry.speculative.successes = 0;
+                }
+              })
+              .catch((err) => {
+                // Speculative translation failures are silent; the final pass
+                // surfaces errors. BR-014: back off instead of burning quota.
+                // The failure belongs to the stream, not to the utterance the
+                // call was dispatched for: an id guard here would drop every
+                // quota failure that lands after a flush (the common timing).
+                entry.speculative.penaltyMs = Math.min(
+                  SPECULATIVE_MAX_COOLDOWN_MS,
+                  entry.speculative.penaltyMs * 2,
+                );
+                entry.speculative.successes = 0;
+                // Arm the stream-scoped cooldown so the penalty survives the
+                // next utterance boundary; a quota failure holds the full pause.
+                entry.speculative.cooldownUntil =
+                  Date.now() +
+                  (isQuotaError(err)
+                    ? SPECULATIVE_QUOTA_PAUSE_MS
+                    : entry.speculative.penaltyMs);
               })
               .finally(() => {
                 if (entry.speculative.utteranceId === utteranceId) {
@@ -517,9 +568,19 @@ export class RealtimeGateway
               this.logger.error(
                 `Streaming translation failed for ${payload.meetingId}: ${raw}`,
               );
-              client.emit('meeting:error', {
-                message: `Failed to translate live utterance: ${detail}`,
-              });
+              // BR-014: a quota-exhausted provider gets a short, stable notice
+              // instead of the raw provider payload; other errors are unchanged.
+              if (isQuotaError(err)) {
+                client.emit('meeting:error', {
+                  message:
+                    'Live translation is temporarily degraded: the AI provider quota is exhausted. Captions resume automatically.',
+                  code: 'quota',
+                });
+              } else {
+                client.emit('meeting:error', {
+                  message: `Failed to translate live utterance: ${detail}`,
+                });
+              }
             });
         },
         onError: (message) => {

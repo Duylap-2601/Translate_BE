@@ -425,3 +425,283 @@ describe('RealtimeGateway transcript:final ordering (BR-013, TC-010)', () => {
     expect(harness.prisma.transcriptSegment.create).toHaveBeenCalledTimes(1);
   });
 });
+
+/** Let speculative promises and the translateChain settle without fake timers. */
+async function flushPromises(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  for (let i = 0; i < 4; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+function latinUnits(units: number): string {
+  return Array.from({ length: units }, () => 'w').join(' ');
+}
+
+describe('RealtimeGateway quota degradation (BR-014, TC-013)', () => {
+  it('pauses speculative dispatch for 60 s after a quota failure, then retries', async () => {
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const harness = createLiveTranslationGateway();
+      harness.translation.translateLineStream.mockRejectedValueOnce(
+        Object.assign(new Error('429 quota'), { status: 429 }),
+      );
+      await harness.gateway.handleStreamStart(harness.client as never, {
+        meetingId: MEETING_ID,
+      } as never);
+      const { onInterim } = harness.callbacks();
+
+      onInterim({ utteranceId: 'u1', sourceText: latinUnits(3), startMs: 0, endMs: 400 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+      await flushPromises();
+
+      // Still inside the 60 s quota pause: more units, but no dispatch.
+      now += 1_000;
+      onInterim({ utteranceId: 'u1', sourceText: latinUnits(5), startMs: 0, endMs: 800 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+
+      // Past the pause the half-open retry can dispatch again.
+      now += 60_000;
+      onInterim({ utteranceId: 'u1', sourceText: latinUnits(6), startMs: 0, endMs: 1_200 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('doubles the speculative cooldown after a failure and enforces it', async () => {
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const harness = createLiveTranslationGateway();
+      harness.translation.translateLineStream.mockRejectedValueOnce(
+        new Error('provider down'),
+      );
+      await harness.gateway.handleStreamStart(harness.client as never, {
+        meetingId: MEETING_ID,
+      } as never);
+      const { onInterim } = harness.callbacks();
+
+      onInterim({ utteranceId: 'u1', sourceText: latinUnits(3), startMs: 0, endMs: 400 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+      await flushPromises();
+
+      // 350 ms after the failure: enough for the base 300 ms, not the doubled 600 ms.
+      now += 350;
+      onInterim({ utteranceId: 'u1', sourceText: latinUnits(5), startMs: 0, endMs: 800 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+
+      // At 1200 ms the doubled penalty is satisfied.
+      now = 1_001_200;
+      onInterim({ utteranceId: 'u1', sourceText: latinUnits(6), startMs: 0, endMs: 1_200 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('recovers the base cooldown after three consecutive successful passes', async () => {
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const harness = createLiveTranslationGateway();
+      harness.translation.translateLineStream.mockRejectedValueOnce(
+        new Error('provider down'),
+      );
+      await harness.gateway.handleStreamStart(harness.client as never, {
+        meetingId: MEETING_ID,
+      } as never);
+      const { onInterim } = harness.callbacks();
+
+      // One failure doubles the penalty to 600 ms.
+      onInterim({ utteranceId: 'u1', sourceText: latinUnits(3), startMs: 0, endMs: 400 });
+      await flushPromises();
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+
+      // Three successes at the doubled gap reset the penalty to the 300 ms base.
+      for (const units of [5, 7, 9]) {
+        now += 600;
+        onInterim({ utteranceId: 'u1', sourceText: latinUnits(units), startMs: 0, endMs: now });
+        await flushPromises();
+      }
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(4);
+
+      // A 300 ms gap now dispatches again only because the penalty was reset.
+      now += 300;
+      onInterim({ utteranceId: 'u1', sourceText: latinUnits(11), startMs: 0, endMs: now });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(5);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('keeps the 60 s quota pause across an utterance boundary', async () => {
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const harness = createLiveTranslationGateway();
+      harness.translation.translateLineStream.mockRejectedValueOnce(
+        Object.assign(new Error('429 quota'), { status: 429 }),
+      );
+      await harness.gateway.handleStreamStart(harness.client as never, {
+        meetingId: MEETING_ID,
+      } as never);
+      const { onInterim } = harness.callbacks();
+
+      // Arm the pause under u1.
+      onInterim({ utteranceId: 'u1', sourceText: latinUnits(3), startMs: 0, endMs: 400 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+      await flushPromises();
+
+      // Deepgram rotates the utterance id; 3+ units inside the pause must not
+      // dispatch. The pause belongs to the stream, not the utterance.
+      now += 1_000;
+      onInterim({ utteranceId: 'u2', sourceText: latinUnits(4), startMs: 0, endMs: 800 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+
+      // Still inside the 60 s window on a later flush of the new utterance.
+      now += 5_000;
+      onInterim({ utteranceId: 'u2', sourceText: latinUnits(8), startMs: 0, endMs: 1_200 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('keeps the doubled penalty across an utterance boundary', async () => {
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const harness = createLiveTranslationGateway();
+      harness.translation.translateLineStream.mockRejectedValueOnce(
+        new Error('provider down'),
+      );
+      await harness.gateway.handleStreamStart(harness.client as never, {
+        meetingId: MEETING_ID,
+      } as never);
+      const { onInterim } = harness.callbacks();
+
+      // One failure under u1 doubles the penalty to 600 ms.
+      onInterim({ utteranceId: 'u1', sourceText: latinUnits(3), startMs: 0, endMs: 400 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+      await flushPromises();
+
+      // 350 ms after the failure a new utterance is still inside the penalty.
+      now += 350;
+      onInterim({ utteranceId: 'u2', sourceText: latinUnits(3), startMs: 0, endMs: 800 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+
+      // Past the 600 ms penalty the new utterance may dispatch.
+      now = 1_001_200;
+      onInterim({ utteranceId: 'u2', sourceText: latinUnits(5), startMs: 0, endMs: 1_200 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('emits a short quota notice for a final-pass quota failure', async () => {
+    const harness = createLiveTranslationGateway();
+    await harness.gateway.handleStreamStart(harness.client as never, {
+      meetingId: MEETING_ID,
+    } as never);
+    harness.translation.translateLineStream.mockRejectedValueOnce(
+      Object.assign(
+        new Error('{"error":{"code":429,"message":"quota exceeded"}}'),
+        { status: 429 },
+      ),
+    );
+
+    harness.callbacks().onUtteranceFinal({
+      utteranceId: 'u9',
+      sourceText: '你好世界朋友',
+      detectedLanguage: 'zh',
+      startMs: 0,
+      endMs: 1_200,
+    });
+    await flushPromises();
+
+    const errors = harness.client.emit.mock.calls.filter(
+      (call) => call[0] === 'meeting:error',
+    );
+    expect(errors).toHaveLength(1);
+    const payload = errors[0]?.[1] as { message: string; code?: string };
+    expect(payload.code).toBe('quota');
+    expect(payload.message).not.toContain('429');
+    expect(payload.message).not.toContain('{"error"');
+  });
+
+  it('keeps the existing final-pass error for a non-quota failure', async () => {
+    const harness = createLiveTranslationGateway();
+    await harness.gateway.handleStreamStart(harness.client as never, {
+      meetingId: MEETING_ID,
+    } as never);
+    harness.translation.translateLineStream.mockRejectedValueOnce(
+      new Error('upstream exploded'),
+    );
+
+    harness.callbacks().onUtteranceFinal({
+      utteranceId: 'u10',
+      sourceText: '你好世界朋友',
+      detectedLanguage: 'zh',
+      startMs: 0,
+      endMs: 1_200,
+    });
+    await flushPromises();
+
+    const errors = harness.client.emit.mock.calls.filter(
+      (call) => call[0] === 'meeting:error',
+    );
+    expect(errors).toHaveLength(1);
+    const payload = errors[0]?.[1] as { message: string; code?: string };
+    expect(payload.message).toMatch(/^Failed to translate live utterance: /);
+    expect('code' in payload).toBe(false);
+  });
+});
+
+describe('RealtimeGateway quota breaker across an utterance rotation (BR-014, TC-013)', () => {
+  it('arms the pause even when the failing pass settles after the id rotated', async () => {
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const harness = createLiveTranslationGateway();
+      await harness.gateway.handleStreamStart(harness.client as never, {
+        meetingId: MEETING_ID,
+      } as never);
+      const { onInterim } = harness.callbacks();
+
+      let rejectFirst: (error: unknown) => void = () => {};
+      harness.translation.translateLineStream.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      );
+
+      onInterim({ utteranceId: 'u1', sourceText: latinUnits(3), startMs: 0, endMs: 400 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+
+      // Deepgram rotates the utterance id while the speculative call is still
+      // in flight; the new utterance dispatches its own (overlapping) pass.
+      now += 200;
+      onInterim({ utteranceId: 'u2', sourceText: latinUnits(3), startMs: 0, endMs: 600 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(2);
+
+      rejectFirst(Object.assign(new Error('429 quota'), { status: 429 }));
+      await flushPromises();
+
+      // The stream-scoped 60 s pause still applies after the rotation.
+      now += 30_000;
+      onInterim({ utteranceId: 'u3', sourceText: latinUnits(4), startMs: 0, endMs: 900 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(2);
+
+      // Past the pause, the half-open retry dispatches again.
+      now += 31_000;
+      onInterim({ utteranceId: 'u4', sourceText: latinUnits(5), startMs: 0, endMs: 1_200 });
+      expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(3);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+});

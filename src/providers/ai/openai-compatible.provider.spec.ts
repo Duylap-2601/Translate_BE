@@ -13,6 +13,19 @@ function makeConfig(): ConfigService {
   } as unknown as ConfigService;
 }
 
+function makeTextConfig(): ConfigService {
+  const values: Record<string, string> = {
+    'ai.provider': 'groq',
+    'ai.apiKey': 'gsk_test_key',
+    'ai.baseUrl': 'https://api.groq.com/openai/v1',
+    'ai.textApiKey': 'text_test_key',
+    'ai.textBaseUrl': 'https://text.example.com/openai/v1',
+  };
+  return {
+    get: (key: string) => values[key],
+  } as unknown as ConfigService;
+}
+
 function makeTinyPcmWav(durationSamples = 1600): Buffer {
   const sampleRate = 16_000;
   const dataBytes = durationSamples * 2;
@@ -218,5 +231,256 @@ describe('live endpoint routing (TC-012)', () => {
     expect((provider as unknown as { liveClient: unknown }).liveClient).toBe(
       (provider as unknown as { textClient: unknown }).textClient,
     );
+  });
+});
+
+describe('provider quota fallback (TC-013)', () => {
+  type ChatStub = {
+    chat: { completions: { create: (payload: unknown) => unknown } };
+  };
+
+  const quotaError = (): Error =>
+    Object.assign(new Error('429 quota exceeded'), { status: 429 });
+
+  function providerWithClients(
+    textCreate: (payload: unknown) => unknown,
+    mainCreate: (payload: unknown) => unknown,
+  ): OpenAiCompatibleProvider {
+    const provider = new OpenAiCompatibleProvider(makeTextConfig());
+    (provider as unknown as { textClient: ChatStub }).textClient = {
+      chat: { completions: { create: textCreate } },
+    };
+    (provider as unknown as { client: ChatStub }).client = {
+      chat: { completions: { create: mainCreate } },
+    };
+    return provider;
+  }
+
+  it('retries a non-fast completion once on the main client after a quota error', async () => {
+    const textCreate = vi.fn().mockRejectedValue(quotaError());
+    const mainCreate = vi.fn().mockResolvedValue({
+      choices: [{ message: { content: 'Xin chao' } }],
+    });
+    const provider = providerWithClients(textCreate, mainCreate);
+
+    await expect(
+      provider.complete([{ role: 'user', content: 'Hello' }], 'llama-3.1-8b-instant'),
+    ).resolves.toBe('Xin chao');
+    expect(mainCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('never retries a fast completion after a quota error', async () => {
+    const rejectingCreate = vi.fn().mockRejectedValue(quotaError());
+    const mainCreate = vi.fn();
+    const provider = new OpenAiCompatibleProvider(makeTextConfig());
+    const stub: ChatStub = {
+      chat: { completions: { create: rejectingCreate } },
+    };
+    (provider as unknown as { textClient: ChatStub }).textClient = stub;
+    (provider as unknown as { liveClient: ChatStub }).liveClient = stub;
+    (provider as unknown as { client: ChatStub }).client = {
+      chat: { completions: { create: mainCreate } },
+    };
+
+    await expect(
+      provider.complete(
+        [{ role: 'user', content: 'Hello' }],
+        'llama-3.1-8b-instant',
+        { fast: true },
+      ),
+    ).rejects.toThrow('429 quota exceeded');
+    expect(mainCreate).not.toHaveBeenCalled();
+  });
+
+  it('never retries when the failure is not a quota error', async () => {
+    const textCreate = vi.fn().mockRejectedValue(new Error('boom'));
+    const mainCreate = vi.fn();
+    const provider = providerWithClients(textCreate, mainCreate);
+
+    await expect(
+      provider.complete([{ role: 'user', content: 'Hello' }], 'llama-3.1-8b-instant'),
+    ).rejects.toThrow('boom');
+    expect(mainCreate).not.toHaveBeenCalled();
+  });
+
+  it('retries a stream on the main client when no delta was emitted yet', async () => {
+    const mainCreate = vi.fn().mockResolvedValue({
+      async *[Symbol.asyncIterator]() {
+        yield { choices: [{ delta: { content: 'Xin' } }] };
+        yield { choices: [{ delta: { content: ' chao' } }] };
+      },
+    });
+    const provider = providerWithClients(
+      vi.fn().mockRejectedValue(quotaError()),
+      mainCreate,
+    );
+    const deltas: string[] = [];
+
+    await expect(
+      provider.completeStream(
+        [{ role: 'user', content: 'Hello' }],
+        'llama-3.1-8b-instant',
+        {},
+        (accumulated) => deltas.push(accumulated),
+      ),
+    ).resolves.toBe('Xin chao');
+    expect(mainCreate).toHaveBeenCalledTimes(1);
+    expect(deltas.at(-1)).toBe('Xin chao');
+  });
+
+  it('never retries a stream that already delivered a delta', async () => {
+    const textCreate = vi.fn().mockResolvedValue({
+      async *[Symbol.asyncIterator]() {
+        yield { choices: [{ delta: { content: 'Xin' } }] };
+        throw quotaError();
+      },
+    });
+    const mainCreate = vi.fn();
+    const provider = providerWithClients(textCreate, mainCreate);
+    const deltas: string[] = [];
+
+    await expect(
+      provider.completeStream(
+        [{ role: 'user', content: 'Hello' }],
+        'llama-3.1-8b-instant',
+        {},
+        (accumulated) => deltas.push(accumulated),
+      ),
+    ).rejects.toThrow('429 quota exceeded');
+    expect(deltas).toEqual(['Xin']);
+    expect(mainCreate).not.toHaveBeenCalled();
+  });
+
+  it('sends the main provider default model on fallback and returns its content', async () => {
+    const textCreate = vi.fn().mockRejectedValue(quotaError());
+    const mainCreate = vi.fn().mockResolvedValue({
+      choices: [{ message: { content: 'Xin chao' } }],
+    });
+    const provider = providerWithClients(textCreate, mainCreate);
+
+    await expect(
+      provider.complete(
+        [{ role: 'user', content: 'Hello' }],
+        'gemini-2.5-flash-lite',
+      ),
+    ).resolves.toBe('Xin chao');
+    expect(textCreate.mock.calls[0][0]).toMatchObject({
+      model: 'gemini-2.5-flash-lite',
+    });
+    expect(mainCreate.mock.calls[0][0]).toMatchObject({
+      model: 'openai/gpt-oss-20b',
+    });
+  });
+
+  it('rethrows the original quota error when the fallback also fails', async () => {
+    const original = quotaError();
+    const textCreate = vi.fn().mockRejectedValue(original);
+    const mainCreate = vi
+      .fn()
+      .mockRejectedValue(
+        Object.assign(new Error('model_not_found'), { status: 404 }),
+      );
+    const provider = providerWithClients(textCreate, mainCreate);
+
+    await expect(
+      provider.complete(
+        [{ role: 'user', content: 'Hello' }],
+        'gemini-2.5-flash-lite',
+      ),
+    ).rejects.toBe(original);
+    expect(mainCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends the main provider default model on stream fallback', async () => {
+    const textCreate = vi.fn().mockRejectedValue(quotaError());
+    const mainCreate = vi.fn().mockResolvedValue({
+      async *[Symbol.asyncIterator]() {
+        yield { choices: [{ delta: { content: 'Xin chao' } }] };
+      },
+    });
+    const provider = providerWithClients(textCreate, mainCreate);
+    const deltas: string[] = [];
+
+    await expect(
+      provider.completeStream(
+        [{ role: 'user', content: 'Hello' }],
+        'gemini-2.5-flash-lite',
+        {},
+        (accumulated) => deltas.push(accumulated),
+      ),
+    ).resolves.toBe('Xin chao');
+    expect(textCreate.mock.calls[0][0]).toMatchObject({
+      model: 'gemini-2.5-flash-lite',
+    });
+    expect(mainCreate.mock.calls[0][0]).toMatchObject({
+      model: 'openai/gpt-oss-20b',
+    });
+  });
+
+  it('rethrows the original quota error when the stream fallback also fails', async () => {
+    const original = quotaError();
+    const textCreate = vi.fn().mockRejectedValue(original);
+    const mainCreate = vi
+      .fn()
+      .mockRejectedValue(new Error('model_not_found'));
+    const provider = providerWithClients(textCreate, mainCreate);
+    const deltas: string[] = [];
+
+    await expect(
+      provider.completeStream(
+        [{ role: 'user', content: 'Hello' }],
+        'gemini-2.5-flash-lite',
+        {},
+        (accumulated) => deltas.push(accumulated),
+      ),
+    ).rejects.toBe(original);
+    expect(mainCreate).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('provider quota fallback reasoning effort (TC-013)', () => {
+  type ChatStub = {
+    chat: { completions: { create: (payload: unknown) => unknown } };
+  };
+
+  it('drops reasoning_effort when the fallback model is not a reasoning model', async () => {
+    const values: Record<string, string> = {
+      'ai.provider': 'openai',
+      'ai.apiKey': 'sk_test_key',
+      'ai.baseUrl': 'https://api.openai.com/v1',
+      'ai.textApiKey': 'sk_text_key',
+      'ai.textBaseUrl': 'https://text.example.test/v1',
+    };
+    const provider = new OpenAiCompatibleProvider({
+      get: (key: string) => values[key],
+    } as unknown as ConfigService);
+
+    const textCreate = vi
+      .fn()
+      .mockRejectedValue(
+        Object.assign(new Error('429 quota exceeded'), { status: 429 }),
+      );
+    const mainCreate = vi.fn().mockResolvedValue({
+      choices: [{ message: { content: 'Xin chao' } }],
+    });
+    (provider as unknown as { textClient: ChatStub }).textClient = {
+      chat: { completions: { create: textCreate } },
+    };
+    (provider as unknown as { client: ChatStub }).client = {
+      chat: { completions: { create: mainCreate } },
+    };
+
+    await expect(
+      provider.complete([{ role: 'user', content: 'Hello' }], 'o3-mini', {
+        reasoningEffort: 'low',
+      }),
+    ).resolves.toBe('Xin chao');
+
+    const primary = textCreate.mock.calls[0]?.[0] as Record<string, unknown>;
+    const fallback = mainCreate.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(primary.model).toBe('o3-mini');
+    expect(primary.reasoning_effort).toBe('low');
+    expect(fallback.model).toBe('gpt-4o-mini');
+    expect(fallback).not.toHaveProperty('reasoning_effort');
   });
 });

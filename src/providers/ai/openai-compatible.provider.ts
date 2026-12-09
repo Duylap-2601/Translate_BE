@@ -3,6 +3,10 @@ import { ConfigService } from '@nestjs/config';
 import { spawn } from 'node:child_process';
 import OpenAI from 'openai';
 
+import {
+  AI_PROVIDER_DEFAULTS,
+  type AiProviderName,
+} from '../../config/ai-providers.js';
 import type {
   AiProvider,
   ChatMessage,
@@ -11,6 +15,7 @@ import type {
   TranscribeOptions,
   TranscriptionResult,
 } from './ai-provider.interface.js';
+import { isQuotaError } from './quota-error.js';
 
 function isReasoningModel(model: string): boolean {
   const normalized = model.toLowerCase();
@@ -173,6 +178,15 @@ export class OpenAiCompatibleProvider implements AiProvider {
     return selected;
   }
 
+  /**
+   * BR-014: the main client to retry a quota-exhausted request on, when it is
+   * configured and different from the client that just failed. Returns null
+   * when there is no distinct main client to fall back to.
+   */
+  private fallbackClient(used: OpenAI): OpenAI | null {
+    return this.client && this.client !== used ? this.client : null;
+  }
+
   private requireModel(value: string | undefined, feature: string): string {
     if (!value) {
       throw new Error(
@@ -224,7 +238,7 @@ export class OpenAiCompatibleProvider implements AiProvider {
     const client = this.requireClient(options.fast ? 'live' : 'text');
     const reasoningEffort = resolveReasoningEffort(model, options);
 
-    const response = await client.chat.completions.create({
+    const payload: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
       model,
       messages,
       temperature: options.temperature ?? 0.2,
@@ -233,28 +247,54 @@ export class OpenAiCompatibleProvider implements AiProvider {
       ...(options.responseFormat === 'json_object'
         ? { response_format: { type: 'json_object' } }
         : {}),
-    });
+    };
+
+    let response;
+    try {
+      response = await client.chat.completions.create(payload);
+    } catch (error) {
+      // A speculative pass is worthless once it fails: never retry it.
+      if (options.fast || !isQuotaError(error)) {
+        throw error;
+      }
+      const fallback = this.fallbackClient(client);
+      if (!fallback) {
+        throw error;
+      }
+      // The main provider may not know the requested model (e.g. a Gemini
+      // model id sent to Groq), so translate onto its own default model.
+      const fallbackModel =
+        AI_PROVIDER_DEFAULTS[this.provider as AiProviderName]?.translationModel ||
+        model;
+      this.logger.warn(
+        `Translation provider quota exhausted for model ${model}; retrying on the main client with model ${fallbackModel}`,
+      );
+      // The fallback model is not necessarily a reasoning model, so re-resolve
+      // the effort instead of replaying the requested model's value.
+      const fallbackPayload = { ...payload, model: fallbackModel };
+      const fallbackEffort = resolveReasoningEffort(fallbackModel, options);
+      if (fallbackEffort) {
+        fallbackPayload.reasoning_effort = fallbackEffort;
+      } else {
+        delete fallbackPayload.reasoning_effort;
+      }
+      try {
+        response = await fallback.chat.completions.create(fallbackPayload);
+      } catch {
+        // Preserve the original quota error so the gateway still classifies it.
+        throw error;
+      }
+    }
 
     return response.choices[0]?.message?.content?.trim() ?? '';
   }
 
-  async completeStream(
-    messages: ChatMessage[],
-    model: string,
-    options: CompleteOptions,
+  private async runStream(
+    client: OpenAI,
+    payload: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
     onDelta: (accumulatedText: string) => void,
   ): Promise<string> {
-    const client = this.requireClient(options.fast ? 'live' : 'text');
-    const reasoningEffort = resolveReasoningEffort(model, options);
-
-    const stream = await client.chat.completions.create({
-      model,
-      messages,
-      temperature: options.temperature ?? 0.2,
-      stream: true,
-      ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
-      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
-    });
+    const stream = await client.chat.completions.create(payload);
 
     let accumulated = '';
     for await (const chunk of stream) {
@@ -266,6 +306,66 @@ export class OpenAiCompatibleProvider implements AiProvider {
     }
 
     return accumulated.trim();
+  }
+
+  async completeStream(
+    messages: ChatMessage[],
+    model: string,
+    options: CompleteOptions,
+    onDelta: (accumulatedText: string) => void,
+  ): Promise<string> {
+    const client = this.requireClient(options.fast ? 'live' : 'text');
+    const reasoningEffort = resolveReasoningEffort(model, options);
+
+    const payload: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming = {
+      model,
+      messages,
+      temperature: options.temperature ?? 0.2,
+      stream: true,
+      ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+    };
+
+    // A stream that already delivered output can never be safely restarted:
+    // the consumer has seen partial text, so a retry would duplicate it.
+    let emittedDelta = false;
+    const emit = (accumulatedText: string): void => {
+      emittedDelta = true;
+      onDelta(accumulatedText);
+    };
+
+    try {
+      return await this.runStream(client, payload, emit);
+    } catch (error) {
+      if (options.fast || emittedDelta || !isQuotaError(error)) {
+        throw error;
+      }
+      const fallback = this.fallbackClient(client);
+      if (!fallback) {
+        throw error;
+      }
+      // The main provider may not know the requested model (e.g. a Gemini
+      // model id sent to Groq), so translate onto its own default model.
+      const fallbackModel =
+        AI_PROVIDER_DEFAULTS[this.provider as AiProviderName]?.translationModel ||
+        model;
+      this.logger.warn(
+        `Translation provider quota exhausted for model ${model}; retrying on the main client with model ${fallbackModel}`,
+      );
+      const fallbackPayload = { ...payload, model: fallbackModel };
+      const fallbackEffort = resolveReasoningEffort(fallbackModel, options);
+      if (fallbackEffort) {
+        fallbackPayload.reasoning_effort = fallbackEffort;
+      } else {
+        delete fallbackPayload.reasoning_effort;
+      }
+      try {
+        return await this.runStream(fallback, fallbackPayload, emit);
+      } catch {
+        // Preserve the original quota error so the gateway still classifies it.
+        throw error;
+      }
+    }
   }
 
   async synthesizeSpeech(
