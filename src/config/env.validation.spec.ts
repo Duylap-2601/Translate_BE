@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { validateEnv } from './env.validation.js';
+import configuration from './configuration.js';
 
 const baseEnv = {
   NODE_ENV: 'test',
@@ -33,5 +34,44 @@ describe('validateEnv', () => {
     expect(() =>
       validateEnv({ ...baseEnv, JWT_ACCESS_SECRET: 'short' }),
     ).toThrow(/JWT_ACCESS_SECRET/);
+  });
+});
+
+describe('AI_LIVE_TRANSLATION_MODEL (BR-012, TC-011)', () => {
+  const restore = (key: string, value: string | undefined) => {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  };
+
+  it('accepts the optional live model', () => {
+    const env = validateEnv({
+      ...baseEnv,
+      AI_LIVE_TRANSLATION_MODEL: 'llama-3.1-8b-instant',
+    });
+    expect(env.AI_LIVE_TRANSLATION_MODEL).toBe('llama-3.1-8b-instant');
+  });
+
+  it('falls back to the translation model in the app config', () => {
+    const saved = {
+      CORS_ORIGIN: process.env.CORS_ORIGIN,
+      AI_PROVIDER: process.env.AI_PROVIDER,
+      AI_TRANSLATION_MODEL: process.env.AI_TRANSLATION_MODEL,
+      AI_LIVE_TRANSLATION_MODEL: process.env.AI_LIVE_TRANSLATION_MODEL,
+    };
+    try {
+      process.env.CORS_ORIGIN = 'http://localhost:5173';
+      process.env.AI_PROVIDER = 'groq';
+      process.env.AI_TRANSLATION_MODEL = 'batch-x';
+      delete process.env.AI_LIVE_TRANSLATION_MODEL;
+      expect(configuration().ai.liveTranslationModel).toBe('batch-x');
+
+      process.env.AI_LIVE_TRANSLATION_MODEL = 'live-y';
+      expect(configuration().ai.liveTranslationModel).toBe('live-y');
+    } finally {
+      restore('CORS_ORIGIN', saved.CORS_ORIGIN);
+      restore('AI_PROVIDER', saved.AI_PROVIDER);
+      restore('AI_TRANSLATION_MODEL', saved.AI_TRANSLATION_MODEL);
+      restore('AI_LIVE_TRANSLATION_MODEL', saved.AI_LIVE_TRANSLATION_MODEL);
+    }
   });
 });

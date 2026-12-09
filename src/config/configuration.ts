@@ -40,6 +40,8 @@ export interface AppConfig {
     baseUrl?: string;
     transcriptionModel: string;
     translationModel: string;
+    /** Live streaming model; defaults to `translationModel` (BR-012). */
+    liveTranslationModel: string;
     textApiKey?: string;
     textBaseUrl?: string;
     ttsModel: string;
@@ -120,6 +122,11 @@ export default (): AppConfig => {
         env.OPENAI_TRANSCRIPTION_MODEL ||
         defaults.transcriptionModel,
       translationModel:
+        env.AI_TRANSLATION_MODEL ||
+        env.OPENAI_TRANSLATION_MODEL ||
+        defaults.translationModel,
+      liveTranslationModel:
+        env.AI_LIVE_TRANSLATION_MODEL ||
         env.AI_TRANSLATION_MODEL ||
         env.OPENAI_TRANSLATION_MODEL ||
         defaults.translationModel,

@@ -318,32 +318,38 @@ export class TranslationService {
     sourceLanguage: string | undefined,
     onPartial: (translatedSoFar: string) => void,
     context?: TranslateContext,
+    options?: { fast?: boolean },
   ): Promise<string> {
     const trimmed = sourceText.trim();
     if (!trimmed) {
       return '';
     }
 
-    const model = this.requireModel();
-    const systemPrompt = [
-      this.buildTranslationRules(targetLanguage, sourceLanguage),
-      'Output ONLY the translated text.',
-      this.buildContextBlock(context),
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+    // BR-012: speculative (fast) passes may use a separate low-TTFT model and a
+    // compact one-line prompt; the final pass keeps the full rules + context.
+    const fast = options?.fast === true;
+    const model = fast ? this.requireLiveModel() : this.requireModel();
+    const systemPrompt = fast
+      ? `Translate the user text into ${targetLanguage}. Reply with the translation only.`
+      : [
+          this.buildTranslationRules(targetLanguage, sourceLanguage),
+          'Output ONLY the translated text.',
+          this.buildContextBlock(context),
+        ]
+          .filter(Boolean)
+          .join('\n\n');
     const messages = [
       { role: 'system' as const, content: systemPrompt },
       { role: 'user' as const, content: trimmed },
     ];
-    const options = {
+    const requestOptions = {
       temperature: 0.1,
-      maxTokens: 180,
+      maxTokens: fast ? 120 : 180,
       reasoningEffort: 'low' as const,
     };
 
     if (!this.ai.completeStream) {
-      const result = await this.ai.complete(messages, model, options);
+      const result = await this.ai.complete(messages, model, requestOptions);
       const clean = result.trim();
       if (clean) onPartial(clean);
       return clean;
@@ -351,9 +357,10 @@ export class TranslationService {
 
     let lastEmitAt = 0;
     let lastText = '';
-    const final = await this.ai.completeStream(messages, model, options, (acc) => {
+    const deltaThrottleMs = fast ? 40 : 60;
+    const final = await this.ai.completeStream(messages, model, requestOptions, (acc) => {
       const now = Date.now();
-      if (now - lastEmitAt >= 60 && acc.trim() !== lastText) {
+      if (now - lastEmitAt >= deltaThrottleMs && acc.trim() !== lastText) {
         lastEmitAt = now;
         lastText = acc.trim();
         onPartial(lastText);
@@ -375,6 +382,13 @@ export class TranslationService {
       );
     }
     return model;
+  }
+
+  /** BR-012: the live model defaults to the batch translation model. */
+  private requireLiveModel(): string {
+    return (
+      this.config.get<string>('ai.liveTranslationModel') || this.requireModel()
+    );
   }
 
   private buildTranslationRules(

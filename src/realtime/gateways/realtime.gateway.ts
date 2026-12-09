@@ -57,7 +57,7 @@ interface PcmChunkPayload {
 
 interface SpeculativeState {
   utteranceId: string;
-  lastWords: number;
+  lastUnits: number;
   lastDispatchedAt: number;
   inFlight: boolean;
 }
@@ -78,6 +78,25 @@ interface ActiveStreamEntry {
 const MAX_CHUNK_BYTES = 10 * 1024 * 1024;
 const MAX_RECENT_LINES = 5;
 const CONTEXT_LINES = 3;
+
+const CJK_UNIT_PATTERN =
+  /[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/g;
+
+/**
+ * BR-011: language-aware speech units for the speculative trigger. Latin-like
+ * languages count space-delimited words; Chinese/Japanese/Korean/Thai have no
+ * spaces, so every two characters count as one unit (a 6-character Chinese
+ * clause is 3 units — enough to start translating before the sentence ends).
+ */
+export function countSpeechUnits(text: string): number {
+  const cjkChars = text.match(CJK_UNIT_PATTERN)?.length ?? 0;
+  const latinWords = text
+    .replace(CJK_UNIT_PATTERN, ' ')
+    .split(/\s+/)
+    .filter((token) => /[A-Za-z0-9\u00c0-\u024f]/.test(token)).length;
+  return latinWords + Math.floor(cjkChars / 2);
+}
+
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -329,7 +348,7 @@ export class RealtimeGateway
       recentLines: [],
       speculative: {
         utteranceId: '',
-        lastWords: 0,
+        lastUnits: 0,
         lastDispatchedAt: 0,
         inFlight: false,
       },
@@ -352,30 +371,30 @@ export class RealtimeGateway
             endMs,
           });
 
-          // Speculative rolling translation: start translating as soon as a
-          // partial clause reaches >= 4 words so the user sees translated text
-          // appear while the speaker is still mid-sentence.
+          // BR-011: speculative rolling translation starts once the partial
+          // clause reaches 3 language-aware units (Latin words, or 2 CJK/Thai
+          // chars per unit) so non-space languages do not stall until the end.
           if (entry.finalizedUtterances.has(utteranceId)) {
             return;
           }
           if (entry.speculative.utteranceId !== utteranceId) {
             entry.speculative = {
               utteranceId,
-              lastWords: 0,
+              lastUnits: 0,
               lastDispatchedAt: 0,
               inFlight: false,
             };
           }
-          const words = sourceText.split(/\s+/).filter(Boolean).length;
+          const units = countSpeechUnits(sourceText);
           const now = Date.now();
           if (
             !entry.speculative.inFlight &&
-            words >= 4 &&
-            words - entry.speculative.lastWords >= 3 &&
-            now - entry.speculative.lastDispatchedAt >= 550
+            units >= 3 &&
+            units - entry.speculative.lastUnits >= 2 &&
+            now - entry.speculative.lastDispatchedAt >= 300
           ) {
             entry.speculative.inFlight = true;
-            entry.speculative.lastWords = words;
+            entry.speculative.lastUnits = units;
             entry.speculative.lastDispatchedAt = now;
 
             void this.translation
@@ -397,6 +416,7 @@ export class RealtimeGateway
                   entry.mode,
                   entry.recentLines.slice(-CONTEXT_LINES),
                 ),
+                { fast: true },
               )
               .catch(() => {
                 // Speculative translation failures are silent; final pass handles errors.
@@ -451,30 +471,43 @@ export class RealtimeGateway
             .then(async () => {
               const translatedText = await translationPromise;
 
-              const saved = await this.prisma.transcriptSegment.create({
-                data: {
-                  meetingId: payload.meetingId,
-                  sourceText,
-                  translatedText,
-                  sourceLanguage:
-                    detectedLanguage ?? meeting.sourceLanguage,
-                  targetLanguage: meeting.targetLanguage,
-                  startMs,
-                  endMs,
-                  status: 'FINAL',
-                },
-              });
-
+              // BR-013: show the finalized subtitle before touching Postgres —
+              // the Neon round-trip must not delay the live caption.
               this.server.to(room).emit('transcript:final', {
-                id: saved.id,
+                id: utteranceId,
                 meetingId: payload.meetingId,
                 chunkId: utteranceId,
                 utteranceId,
-                sourceText: saved.sourceText,
-                translatedText: saved.translatedText,
-                startMs: saved.startMs,
-                endMs: saved.endMs,
+                sourceText,
+                translatedText,
+                startMs,
+                endMs,
               });
+
+              // Persistence is a background side effect: it neither delays the
+              // chain nor drops the emitted event when the DB write fails.
+              void this.prisma.transcriptSegment
+                .create({
+                  data: {
+                    meetingId: payload.meetingId,
+                    sourceText,
+                    translatedText,
+                    sourceLanguage:
+                      detectedLanguage ?? meeting.sourceLanguage,
+                    targetLanguage: meeting.targetLanguage,
+                    startMs,
+                    endMs,
+                    status: 'FINAL',
+                  },
+                })
+                .catch((err) => {
+                  const raw = err instanceof Error ? err.message : String(err);
+                  this.logger.warn(
+                    `Persisting final segment failed for ${payload.meetingId}: ${raw
+                      .replace(/(gsk_|sk-|AIza)[A-Za-z0-9_-]+/g, '[redacted]')
+                      .slice(0, 140)}`,
+                  );
+                });
             })
             .catch((err) => {
               const raw = err instanceof Error ? err.message : String(err);

@@ -303,3 +303,60 @@ describe('TranslationService.translateLines (TC-002)', () => {
     expect(complete).not.toHaveBeenCalled();
   });
 });
+
+describe('TranslationService live fast path (BR-012, TC-011)', () => {
+  function liveConfig(): ConfigService {
+    return {
+      get: (key: string) =>
+        key === 'ai.translationModel'
+          ? 'batch-model'
+          : key === 'ai.liveTranslationModel'
+            ? 'live-model'
+            : undefined,
+    } as unknown as ConfigService;
+  }
+
+  it('uses the live model, a one-line prompt and 120 tokens for fast passes', async () => {
+    const complete = vi.fn().mockResolvedValue('Xin chào');
+    const service = new TranslationService(
+      { complete } as unknown as AiProvider,
+      liveConfig(),
+    );
+
+    const result = await service.translateLineStream(
+      'Hello',
+      'vi',
+      'en',
+      () => {},
+      undefined,
+      { fast: true },
+    );
+
+    expect(result).toBe('Xin chào');
+    const call = complete.mock.calls[0] as [
+      Array<{ content: string }>,
+      string,
+      { maxTokens: number },
+    ];
+    expect(call[1]).toBe('live-model');
+    expect(call[2].maxTokens).toBe(120);
+    expect(call[0][0]?.content).toBe(
+      'Translate the user text into vi. Reply with the translation only.',
+    );
+  });
+
+  it('falls back to the batch model when no live model is configured', async () => {
+    const complete = vi.fn().mockResolvedValue('Xin chào');
+    const service = new TranslationService(
+      { complete } as unknown as AiProvider,
+      makeConfig(),
+    );
+
+    await service.translateLineStream('Hello', 'vi', 'en', () => {}, undefined, {
+      fast: true,
+    });
+
+    const call = complete.mock.calls[0] as [unknown, string];
+    expect(call[1]).toBe('test-model');
+  });
+});

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { RealtimeGateway } from './realtime.gateway.js';
+import { RealtimeGateway, countSpeechUnits } from './realtime.gateway.js';
 
 const VIDEO_ID = '11111111-1111-1111-1111-111111111111';
 const USER_ID = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
@@ -271,5 +271,157 @@ describe('RealtimeGateway.handleStreamStart (TC-005)', () => {
       expect.objectContaining({ mode: 'speech' }),
       expect.any(Object),
     );
+  });
+});
+
+type SessionCallbacks = {
+  onInterim: (p: {
+    utteranceId: string;
+    sourceText: string;
+    startMs: number;
+    endMs: number;
+  }) => void;
+  onUtteranceFinal: (p: {
+    utteranceId: string;
+    sourceText: string;
+    detectedLanguage?: string;
+    startMs: number;
+    endMs: number;
+  }) => void;
+};
+
+function createLiveTranslationGateway() {
+  const emitted: Array<{ event: string; payload: unknown }> = [];
+  const prisma = {
+    meeting: {
+      findFirst: vi.fn().mockResolvedValue({
+        id: MEETING_ID,
+        userId: USER_ID,
+        sourceLanguage: 'zh',
+        targetLanguage: 'vi',
+      }),
+    },
+    // A never-resolving insert proves the emit does not wait for Postgres.
+    transcriptSegment: {
+      create: vi.fn().mockReturnValue(new Promise(() => {})),
+    },
+  };
+  const translation = {
+    translateLineStream: vi.fn().mockResolvedValue('Xin chào'),
+  };
+  let callbacks: SessionCallbacks | undefined;
+  const deepgram = {
+    isConfigured: vi.fn().mockReturnValue(true),
+    createSession: vi.fn((_options: unknown, cbs: SessionCallbacks) => {
+      callbacks = cbs;
+      return { close: vi.fn(), getStreamedSeconds: vi.fn().mockReturnValue(0) };
+    }),
+    getModel: vi.fn().mockReturnValue('nova-3'),
+  };
+  const gateway = new RealtimeGateway(
+    {} as never,
+    {} as never,
+    prisma as never,
+    {} as never,
+    translation as never,
+    {} as never,
+    {} as never,
+    deepgram as never,
+  );
+  gateway.server = {
+    to: vi.fn().mockReturnValue({
+      emit: (event: string, payload: unknown) => emitted.push({ event, payload }),
+    }),
+  } as never;
+
+  return {
+    gateway,
+    prisma,
+    translation,
+    emitted,
+    callbacks: () => {
+      if (!callbacks) throw new Error('deepgram session never created');
+      return callbacks;
+    },
+    client: createClient(),
+  };
+}
+
+describe('countSpeechUnits (BR-011)', () => {
+  it('counts space-delimited words', () => {
+    expect(countSpeechUnits('hello world how are you')).toBe(5);
+  });
+
+  it('counts two CJK/Kana/Hangul/Thai characters as one unit', () => {
+    expect(countSpeechUnits('你好世界朋友')).toBe(3);
+    expect(countSpeechUnits('こんにちは')).toBe(2);
+    expect(countSpeechUnits('안녕하세요')).toBe(2);
+    expect(countSpeechUnits('สวัสดีครับ')).toBe(5);
+  });
+
+  it('mixes Latin words and CJK units', () => {
+    expect(countSpeechUnits('hello 你好')).toBe(2);
+  });
+
+  it('ignores whitespace and punctuation', () => {
+    expect(countSpeechUnits('   ')).toBe(0);
+    expect(countSpeechUnits('… ！')).toBe(0);
+  });
+});
+
+describe('RealtimeGateway speculative translation (BR-011, TC-010)', () => {
+  it('dispatches on three units of CJK interim text and passes fast mode', async () => {
+    const harness = createLiveTranslationGateway();
+    await harness.gateway.handleStreamStart(harness.client as never, {
+      meetingId: MEETING_ID,
+    } as never);
+
+    const callbacks = harness.callbacks();
+    callbacks.onInterim({
+      utteranceId: 'u1',
+      sourceText: '你好',
+      startMs: 0,
+      endMs: 400,
+    });
+    expect(harness.translation.translateLineStream).not.toHaveBeenCalled();
+
+    callbacks.onInterim({
+      utteranceId: 'u1',
+      sourceText: '你好世界朋友',
+      startMs: 0,
+      endMs: 800,
+    });
+
+    expect(harness.translation.translateLineStream).toHaveBeenCalledTimes(1);
+    expect(harness.translation.translateLineStream.mock.calls[0]?.[5]).toEqual({
+      fast: true,
+    });
+  });
+});
+
+describe('RealtimeGateway transcript:final ordering (BR-013, TC-010)', () => {
+  it('emits the final subtitle while the insert is still pending', async () => {
+    const harness = createLiveTranslationGateway();
+    await harness.gateway.handleStreamStart(harness.client as never, {
+      meetingId: MEETING_ID,
+    } as never);
+
+    harness.callbacks().onUtteranceFinal({
+      utteranceId: 'u2',
+      sourceText: '你好世界朋友',
+      detectedLanguage: 'zh',
+      startMs: 0,
+      endMs: 1200,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const finals = harness.emitted.filter((e) => e.event === 'transcript:final');
+    expect(finals).toHaveLength(1);
+    expect(finals[0]?.payload).toMatchObject({
+      id: 'u2',
+      chunkId: 'u2',
+      translatedText: 'Xin chào',
+    });
+    expect(harness.prisma.transcriptSegment.create).toHaveBeenCalledTimes(1);
   });
 });

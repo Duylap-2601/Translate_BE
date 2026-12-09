@@ -52,6 +52,8 @@ const envSchema = z.object({
   AI_BASE_URL: z.string().optional(),
   AI_TRANSCRIPTION_MODEL: z.string().optional(),
   AI_TRANSLATION_MODEL: z.string().optional(),
+  // Optional low-latency model for live streaming translation only.
+  AI_LIVE_TRANSLATION_MODEL: z.string().optional(),
   AI_TEXT_API_KEY: z.string().optional(),
   AI_TEXT_BASE_URL: z.string().optional(),
   AI_TTS_MODEL: z.string().optional(),
