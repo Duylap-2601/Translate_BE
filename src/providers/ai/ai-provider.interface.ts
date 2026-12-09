@@ -27,6 +27,11 @@ export interface CompleteOptions {
   maxTokens?: number;
   responseFormat?: 'json_object';
   reasoningEffort?: 'low' | 'medium' | 'high';
+  /**
+   * Marks a speculative live call (BR-012): it routes through the live-only
+   * endpoint when one is configured, otherwise the text endpoint.
+   */
+  fast?: boolean;
 }
 
 export interface SpeechOptions {

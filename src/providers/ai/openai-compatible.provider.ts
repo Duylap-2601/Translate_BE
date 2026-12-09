@@ -99,6 +99,7 @@ export class OpenAiCompatibleProvider implements AiProvider {
   private readonly logger = new Logger(OpenAiCompatibleProvider.name);
   private readonly client: OpenAI | null;
   private readonly textClient: OpenAI | null;
+  private readonly liveClient: OpenAI | null;
   private readonly provider: string;
 
   constructor(private readonly config: ConfigService) {
@@ -135,6 +136,21 @@ export class OpenAiCompatibleProvider implements AiProvider {
       this.textClient = this.client;
     }
 
+    const liveApiKey = config.get<string>('ai.liveTextApiKey') ?? textApiKey;
+    const liveBaseUrl = config.get<string>('ai.liveTextBaseUrl') ?? textBaseUrl;
+    if (config.get<string>('ai.liveTextApiKey') || config.get<string>('ai.liveTextBaseUrl')) {
+      // A speculative pass is worthless once the utterance ends, so the live
+      // client fails fast (30 s timeout, 1 retry) instead of retrying for 90 s.
+      this.liveClient = new OpenAI({
+        apiKey: liveApiKey || 'not-needed',
+        timeout: 30_000,
+        maxRetries: 1,
+        ...(liveBaseUrl ? { baseURL: liveBaseUrl } : {}),
+      });
+    } else {
+      this.liveClient = this.textClient;
+    }
+
     if (!this.client) {
       this.logger.warn(
         `AI provider "${provider}" has no API key configured. AI features will fail until AI_API_KEY is set.`,
@@ -142,8 +158,13 @@ export class OpenAiCompatibleProvider implements AiProvider {
     }
   }
 
-  private requireClient(kind: 'default' | 'text' = 'default'): OpenAI {
-    const selected = kind === 'text' ? this.textClient : this.client;
+  private requireClient(kind: 'default' | 'text' | 'live' = 'default'): OpenAI {
+    const selected =
+      kind === 'live'
+        ? this.liveClient
+        : kind === 'text'
+          ? this.textClient
+          : this.client;
     if (!selected) {
       throw new Error(
         `AI provider "${this.provider}" is not configured (missing AI_API_KEY)`,
@@ -200,7 +221,7 @@ export class OpenAiCompatibleProvider implements AiProvider {
     model: string,
     options: CompleteOptions = {},
   ): Promise<string> {
-    const client = this.requireClient('text');
+    const client = this.requireClient(options.fast ? 'live' : 'text');
     const reasoningEffort = resolveReasoningEffort(model, options);
 
     const response = await client.chat.completions.create({
@@ -223,7 +244,7 @@ export class OpenAiCompatibleProvider implements AiProvider {
     options: CompleteOptions,
     onDelta: (accumulatedText: string) => void,
   ): Promise<string> {
-    const client = this.requireClient('text');
+    const client = this.requireClient(options.fast ? 'live' : 'text');
     const reasoningEffort = resolveReasoningEffort(model, options);
 
     const stream = await client.chat.completions.create({

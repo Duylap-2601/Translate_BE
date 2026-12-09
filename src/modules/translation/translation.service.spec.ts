@@ -336,13 +336,27 @@ describe('TranslationService live fast path (BR-012, TC-011)', () => {
     const call = complete.mock.calls[0] as [
       Array<{ content: string }>,
       string,
-      { maxTokens: number },
+      { maxTokens: number; fast?: boolean },
     ];
     expect(call[1]).toBe('live-model');
     expect(call[2].maxTokens).toBe(120);
+    expect(call[2].fast).toBe(true);
     expect(call[0][0]?.content).toBe(
       'Translate the user text into vi. Reply with the translation only.',
     );
+  });
+
+  it('does not mark a normal (non-fast) line stream as fast', async () => {
+    const complete = vi.fn().mockResolvedValue('Xin chào');
+    const service = new TranslationService(
+      { complete } as unknown as AiProvider,
+      makeConfig(),
+    );
+
+    await service.translateLineStream('Hello', 'vi', 'en', () => {});
+
+    const call = complete.mock.calls[0] as [unknown, string, Record<string, unknown>];
+    expect(call[2]).not.toHaveProperty('fast');
   });
 
   it('falls back to the batch model when no live model is configured', async () => {

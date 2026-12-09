@@ -44,6 +44,9 @@ export interface AppConfig {
     liveTranslationModel: string;
     textApiKey?: string;
     textBaseUrl?: string;
+    /** Live-only endpoint for speculative live translation (BR-012). */
+    liveTextApiKey?: string;
+    liveTextBaseUrl?: string;
     ttsModel: string;
     ttsVoice: string;
     realtimeTranscriptionModel?: string;
@@ -132,6 +135,8 @@ export default (): AppConfig => {
         defaults.translationModel,
       textApiKey: env.AI_TEXT_API_KEY || undefined,
       textBaseUrl: env.AI_TEXT_BASE_URL || undefined,
+      liveTextApiKey: env.AI_LIVE_TEXT_API_KEY || undefined,
+      liveTextBaseUrl: env.AI_LIVE_TEXT_BASE_URL || undefined,
       ttsModel: env.AI_TTS_MODEL || env.OPENAI_TTS_MODEL || defaults.ttsModel,
       ttsVoice: env.AI_TTS_VOICE || defaults.ttsVoice,
       realtimeTranscriptionModel:

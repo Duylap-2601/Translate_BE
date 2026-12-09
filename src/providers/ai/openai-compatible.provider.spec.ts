@@ -130,3 +130,93 @@ describe('OpenAiCompatibleProvider.synthesizeSpeech', () => {
     expect(result).toEqual(fakeMp3);
   });
 });
+
+describe('live endpoint routing (TC-012)', () => {
+  const baseValues: Record<string, string> = {
+    'ai.provider': 'groq',
+    'ai.apiKey': 'gsk_test_key',
+    'ai.baseUrl': 'https://api.groq.com/openai/v1',
+  };
+
+  function configWith(values: Record<string, string>): ConfigService {
+    return {
+      get: (key: string) => values[key],
+    } as unknown as ConfigService;
+  }
+
+  type ChatStub = {
+    chat: { completions: { create: (payload: unknown) => unknown } };
+  };
+
+  it('routes fast completions through the configured live client only', async () => {
+    const provider = new OpenAiCompatibleProvider(
+      configWith({
+        ...baseValues,
+        'ai.liveTextApiKey': 'live_key',
+        'ai.liveTextBaseUrl': 'https://live.example/v1',
+      }),
+    );
+    const liveCreate = vi.fn().mockResolvedValue({
+      choices: [{ message: { content: 'live' } }],
+    });
+    const textCreate = vi.fn().mockResolvedValue({
+      choices: [{ message: { content: 'text' } }],
+    });
+    (provider as unknown as { liveClient: ChatStub }).liveClient = {
+      chat: { completions: { create: liveCreate } },
+    };
+    (provider as unknown as { textClient: ChatStub }).textClient = {
+      chat: { completions: { create: textCreate } },
+    };
+
+    const result = await provider.complete(
+      [{ role: 'user', content: 'Hello' }],
+      'gemini-2.5-flash-lite',
+      { fast: true },
+    );
+
+    expect(result).toBe('live');
+    expect(liveCreate).toHaveBeenCalledTimes(1);
+    expect(textCreate).not.toHaveBeenCalled();
+  });
+
+  it('routes normal completions through the text client only', async () => {
+    const provider = new OpenAiCompatibleProvider(
+      configWith({
+        ...baseValues,
+        'ai.liveTextApiKey': 'live_key',
+        'ai.liveTextBaseUrl': 'https://live.example/v1',
+      }),
+    );
+    const liveCreate = vi.fn().mockResolvedValue({
+      choices: [{ message: { content: 'live' } }],
+    });
+    const textCreate = vi.fn().mockResolvedValue({
+      choices: [{ message: { content: 'text' } }],
+    });
+    (provider as unknown as { liveClient: ChatStub }).liveClient = {
+      chat: { completions: { create: liveCreate } },
+    };
+    (provider as unknown as { textClient: ChatStub }).textClient = {
+      chat: { completions: { create: textCreate } },
+    };
+
+    const result = await provider.complete(
+      [{ role: 'user', content: 'Hello' }],
+      'llama-3.1-8b-instant',
+      {},
+    );
+
+    expect(result).toBe('text');
+    expect(textCreate).toHaveBeenCalledTimes(1);
+    expect(liveCreate).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the text client when no live endpoint is configured', () => {
+    const provider = new OpenAiCompatibleProvider(configWith(baseValues));
+
+    expect((provider as unknown as { liveClient: unknown }).liveClient).toBe(
+      (provider as unknown as { textClient: unknown }).textClient,
+    );
+  });
+});

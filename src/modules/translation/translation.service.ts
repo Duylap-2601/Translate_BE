@@ -346,6 +346,7 @@ export class TranslationService {
       temperature: 0.1,
       maxTokens: fast ? 120 : 180,
       reasoningEffort: 'low' as const,
+      ...(fast ? { fast: true } : {}),
     };
 
     if (!this.ai.completeStream) {

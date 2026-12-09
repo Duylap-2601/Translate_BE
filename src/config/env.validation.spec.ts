@@ -74,4 +74,36 @@ describe('AI_LIVE_TRANSLATION_MODEL (BR-012, TC-011)', () => {
       restore('AI_LIVE_TRANSLATION_MODEL', saved.AI_LIVE_TRANSLATION_MODEL);
     }
   });
+
+  it('accepts the optional live endpoint vars and mirrors them into the app config', () => {
+    const env = validateEnv({
+      ...baseEnv,
+      AI_LIVE_TEXT_API_KEY: 'live-key',
+      AI_LIVE_TEXT_BASE_URL: 'https://live.example/v1',
+    });
+    expect(env.AI_LIVE_TEXT_API_KEY).toBe('live-key');
+    expect(env.AI_LIVE_TEXT_BASE_URL).toBe('https://live.example/v1');
+
+    const saved = {
+      CORS_ORIGIN: process.env.CORS_ORIGIN,
+      AI_PROVIDER: process.env.AI_PROVIDER,
+      AI_LIVE_TEXT_API_KEY: process.env.AI_LIVE_TEXT_API_KEY,
+      AI_LIVE_TEXT_BASE_URL: process.env.AI_LIVE_TEXT_BASE_URL,
+    };
+    try {
+      process.env.CORS_ORIGIN = 'http://localhost:5173';
+      process.env.AI_PROVIDER = 'groq';
+      process.env.AI_LIVE_TEXT_API_KEY = 'live-key';
+      process.env.AI_LIVE_TEXT_BASE_URL = 'https://live.example/v1';
+
+      const ai = configuration().ai;
+      expect(ai.liveTextApiKey).toBe('live-key');
+      expect(ai.liveTextBaseUrl).toBe('https://live.example/v1');
+    } finally {
+      restore('CORS_ORIGIN', saved.CORS_ORIGIN);
+      restore('AI_PROVIDER', saved.AI_PROVIDER);
+      restore('AI_LIVE_TEXT_API_KEY', saved.AI_LIVE_TEXT_API_KEY);
+      restore('AI_LIVE_TEXT_BASE_URL', saved.AI_LIVE_TEXT_BASE_URL);
+    }
+  });
 });

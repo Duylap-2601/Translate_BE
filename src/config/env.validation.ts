@@ -56,6 +56,10 @@ const envSchema = z.object({
   AI_LIVE_TRANSLATION_MODEL: z.string().optional(),
   AI_TEXT_API_KEY: z.string().optional(),
   AI_TEXT_BASE_URL: z.string().optional(),
+  // Optional live-only endpoint for speculative live translation (BR-012).
+  // Falls back to AI_TEXT_*, then the main provider; batch/video unaffected.
+  AI_LIVE_TEXT_API_KEY: z.string().optional(),
+  AI_LIVE_TEXT_BASE_URL: z.string().optional(),
   AI_TTS_MODEL: z.string().optional(),
   AI_TTS_VOICE: z.string().optional(),
   AI_REALTIME_TRANSCRIPTION_MODEL: z.string().optional(),
