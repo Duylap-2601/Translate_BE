@@ -8,6 +8,8 @@ import {
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 
+import { sanitizeErrorMessage } from '../../queue/processing-stage.js';
+
 interface ErrorBody {
   statusCode: number;
   path: string;
@@ -43,8 +45,10 @@ export class AllExceptionsFilter implements ExceptionFilter {
         error = body.error as string | undefined;
       }
     } else if (exception instanceof Error) {
-      message = exception.message;
-      this.logger.error(exception.message, exception.stack);
+      // Non-HTTP errors carry raw upstream text (provider SDK messages can echo
+      // credentials): sanitize before logging and before serializing.
+      message = sanitizeErrorMessage(exception.message);
+      this.logger.error(message, exception.stack);
     }
 
     const body: ErrorBody = {

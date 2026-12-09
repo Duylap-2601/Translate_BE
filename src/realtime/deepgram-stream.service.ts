@@ -2,6 +2,24 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import WebSocket from 'ws';
 
+export type StreamMode = 'speech' | 'music';
+
+export interface DeepgramTuning {
+  endpointing: string;
+  utterance_end_ms: string;
+}
+
+/**
+ * Endpointing timing per mode (BR-010). Music tolerates longer gaps between
+ * sung words so sustained vocals are not chopped mid-word; anything that is not
+ * exactly `'music'` coerces to speech.
+ */
+export function resolveDeepgramTuning(mode?: StreamMode): DeepgramTuning {
+  return mode === 'music'
+    ? { endpointing: '500', utterance_end_ms: '1500' }
+    : { endpointing: '200', utterance_end_ms: '1000' };
+}
+
 export interface DeepgramResultMessage {
   type: 'Results';
   is_final?: boolean;
@@ -318,6 +336,7 @@ export class DeepgramStreamService {
     options: {
       sourceLanguage?: string | null;
       baseOffsetMs?: number;
+      mode?: StreamMode;
     },
     callbacks: StreamCallbacks,
   ): DeepgramStreamSession {
@@ -330,6 +349,8 @@ export class DeepgramStreamService {
         ? options.sourceLanguage
         : 'multi';
 
+    const tuning = resolveDeepgramTuning(options.mode);
+
     const params = new URLSearchParams({
       model: this.model,
       language,
@@ -339,8 +360,8 @@ export class DeepgramStreamService {
       interim_results: 'true',
       smart_format: 'true',
       punctuate: 'true',
-      endpointing: '200',
-      utterance_end_ms: '1000',
+      endpointing: tuning.endpointing,
+      utterance_end_ms: tuning.utterance_end_ms,
     });
 
     const url = `wss://api.deepgram.com/v1/listen?${params.toString()}`;

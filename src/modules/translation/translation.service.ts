@@ -32,6 +32,14 @@ export interface TranslateContext {
   glossary?: GlossaryEntry[];
 }
 
+/** Options for the stateless `translateLines` (extension synced captions). */
+export interface TranslateLinesOptions {
+  /** `'music'` switches the prompt to lyric-aware translation. */
+  mode?: 'speech' | 'music';
+  /** Video/lyric title, forwarded to the model as `topicContext`. */
+  title?: string;
+}
+
 const BATCH_SIZE = 25;
 const BATCH_CONCURRENCY = 2;
 const MAX_CONTEXT_LINES = 3;
@@ -99,6 +107,205 @@ export class TranslationService {
     });
 
     return results;
+  }
+
+  /**
+   * Translate a bounded array of caption lines, guaranteeing a 1:1 index
+   * alignment with the input (BR-002): `translations.length === lines.length`.
+   * Blank/whitespace-only lines pass through as `""` without a provider call.
+   * Non-blank lines are batched (25 per call, 2 concurrent) like
+   * `translateSegments`; a batch that comes back with the wrong item count is
+   * retried once with a numbered-line prompt. If the retry still mismatches, the
+   * batch is realigned: missing indices keep their source text and any extras
+   * are dropped, so the 1:1 contract always holds.
+   */
+  async translateLines(
+    lines: string[],
+    targetLanguage: string,
+    sourceLanguage?: string,
+    options?: TranslateLinesOptions,
+  ): Promise<string[]> {
+    const translations: string[] = lines.map(() => '');
+    if (lines.length === 0) {
+      return translations;
+    }
+
+    const indexed = lines
+      .map((text, index) => ({ index, text: text.trim() }))
+      .filter((entry) => entry.text.length > 0);
+    if (indexed.length === 0) {
+      return translations;
+    }
+
+    const model = this.requireModel();
+    const contextBlock = this.buildContextBlock(
+      options?.title ? { topicContext: options.title } : undefined,
+    );
+
+    const batches: Array<Array<{ index: number; text: string }>> = [];
+    for (let i = 0; i < indexed.length; i += BATCH_SIZE) {
+      batches.push(indexed.slice(i, i + BATCH_SIZE));
+    }
+
+    const translatedBatches: string[][] = Array.from(
+      { length: batches.length },
+      () => [],
+    );
+
+    let nextBatchIndex = 0;
+    const workerCount = Math.min(BATCH_CONCURRENCY, batches.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextBatchIndex < batches.length) {
+          const currentIndex = nextBatchIndex;
+          nextBatchIndex += 1;
+          translatedBatches[currentIndex] = await this.translateLineBatch(
+            batches[currentIndex]!,
+            targetLanguage,
+            sourceLanguage,
+            model,
+            options,
+            contextBlock,
+          );
+        }
+      }),
+    );
+
+    batches.forEach((batch, batchIndex) => {
+      const batchTranslations = translatedBatches[batchIndex] ?? [];
+      batch.forEach((entry, itemIndex) => {
+        translations[entry.index] = (batchTranslations[itemIndex] ?? '').trim();
+      });
+    });
+
+    return translations;
+  }
+
+  private async translateLineBatch(
+    batch: Array<{ index: number; text: string }>,
+    targetLanguage: string,
+    sourceLanguage: string | undefined,
+    model: string,
+    options: TranslateLinesOptions | undefined,
+    contextBlock: string,
+  ): Promise<string[]> {
+    const first = await this.requestLineTranslations(
+      batch.map((entry) => entry.text),
+      targetLanguage,
+      sourceLanguage,
+      model,
+      options,
+      contextBlock,
+      false,
+    );
+    if (first.length === batch.length) {
+      return first;
+    }
+
+    this.logger.warn(
+      `Line translation count mismatch: expected ${batch.length}, got ${first.length}; retrying with numbered output`,
+    );
+    const retry = await this.requestLineTranslations(
+      batch.map((entry) => entry.text),
+      targetLanguage,
+      sourceLanguage,
+      model,
+      options,
+      contextBlock,
+      true,
+    );
+    if (retry.length === batch.length) {
+      return retry;
+    }
+
+    // The model refused to align even after the numbered retry: keep the 1:1
+    // contract by padding missing indices with their source text and dropping
+    // any extras, preserving the original index order. The warning carries only
+    // counts, never provider or user content.
+    this.logger.warn(
+      `Line translation count mismatch after retry: expected ${batch.length}, got ${retry.length}; using source text for missing lines`,
+    );
+    return batch.map((entry, itemIndex) => retry[itemIndex] ?? entry.text);
+  }
+
+  private async requestLineTranslations(
+    texts: string[],
+    targetLanguage: string,
+    sourceLanguage: string | undefined,
+    model: string,
+    options: TranslateLinesOptions | undefined,
+    contextBlock: string,
+    numberedOutput: boolean,
+  ): Promise<string[]> {
+    const sourceHint = sourceLanguage ? ` from ${sourceLanguage}` : '';
+    const rules = this.buildTranslationRules(targetLanguage, sourceLanguage);
+    const musicRules =
+      options?.mode === 'music'
+        ? [
+            'The source lines are song lyrics. Translate them into natural, singable target-language lyrics:',
+            'preserve the imagery, emotion and rhythm; never translate word-for-word or literally.',
+            'Keep every lyric line self-contained; do not merge, split or reorder lines.',
+          ].join(' ')
+        : '';
+    const outputRule = numberedOutput
+      ? `Reply with exactly ${texts.length} lines, each prefixed by its 1-based number (e.g. "1. ..."). Do not use JSON.`
+      : `Always answer with a valid JSON array of strings matching the input line count (${texts.length} items).`;
+
+    const systemPrompt = [
+      rules,
+      musicRules,
+      outputRule,
+      contextBlock,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const numbered = texts
+      .map((text, index) => `${index + 1}. ${text}`)
+      .join('\n');
+    const userPrompt = [
+      `Translate each numbered subtitle line${sourceHint} into ${targetLanguage}.`,
+      `Preserve the exact ${texts.length} items in order.`,
+      '',
+      numbered,
+    ].join('\n');
+
+    const content = await this.ai.complete(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      model,
+      { temperature: 0.1, reasoningEffort: 'low' },
+    );
+
+    const parsed = this.parseArray(content);
+    if (parsed) {
+      return parsed;
+    }
+    const numberedParsed = this.parseNumbered(content);
+    if (numberedParsed) {
+      return numberedParsed;
+    }
+    // A single line has no array framing: treat the whole reply as the line.
+    return texts.length === 1 ? [content.trim()] : [];
+  }
+
+  /** Parse `1. text` / `1) text` lines in strict ascending order. */
+  private parseNumbered(content: string): string[] | null {
+    const results: string[] = [];
+    for (const rawLine of content.split(/\r?\n/)) {
+      const match = rawLine.match(/^\s*(\d+)[.)]\s*(.*)$/);
+      if (!match) {
+        continue;
+      }
+      const position = Number(match[1]);
+      if (position !== results.length + 1) {
+        return null;
+      }
+      results.push((match[2] ?? '').trim());
+    }
+    return results.length > 0 ? results : null;
   }
 
   /**

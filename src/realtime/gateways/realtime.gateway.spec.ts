@@ -4,6 +4,7 @@ import { RealtimeGateway } from './realtime.gateway.js';
 
 const VIDEO_ID = '11111111-1111-1111-1111-111111111111';
 const USER_ID = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+const MEETING_ID = '22222222-2222-2222-2222-222222222222';
 
 function createGateway(videoFound: boolean) {
   const prisma = {
@@ -194,5 +195,81 @@ describe('RealtimeGateway.handleDisconnect', () => {
     gateway.handleDisconnect(client as never);
 
     expect(client.leave).toHaveBeenCalledWith(`video:${VIDEO_ID}`);
+  });
+});
+
+function createStreamGateway() {
+  const prisma = {
+    meeting: {
+      findFirst: vi.fn().mockResolvedValue({
+        id: MEETING_ID,
+        userId: USER_ID,
+        sourceLanguage: 'en',
+        targetLanguage: 'vi',
+      }),
+    },
+  };
+  const deepgram = {
+    isConfigured: vi.fn().mockReturnValue(true),
+    createSession: vi.fn().mockReturnValue({
+      close: vi.fn(),
+      getStreamedSeconds: vi.fn().mockReturnValue(0),
+    }),
+    getModel: vi.fn().mockReturnValue('nova-3'),
+  };
+  const gateway = new RealtimeGateway(
+    {} as never,
+    {} as never,
+    prisma as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    deepgram as never,
+  );
+  gateway.server = { to: vi.fn().mockReturnValue({ emit: vi.fn() }) } as never;
+  return { gateway, deepgram, client: createClient() };
+}
+
+describe('RealtimeGateway.handleStreamStart (TC-005)', () => {
+  it("forwards mode 'music' to the Deepgram session", async () => {
+    const { gateway, deepgram, client } = createStreamGateway();
+
+    await gateway.handleStreamStart(client as never, {
+      meetingId: MEETING_ID,
+      mode: 'music',
+    } as never);
+
+    expect(deepgram.createSession).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: 'music' }),
+      expect.any(Object),
+    );
+  });
+
+  it("defaults an omitted mode to 'speech'", async () => {
+    const { gateway, deepgram, client } = createStreamGateway();
+
+    await gateway.handleStreamStart(client as never, {
+      meetingId: MEETING_ID,
+    } as never);
+
+    expect(deepgram.createSession).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: 'speech' }),
+      expect.any(Object),
+    );
+  });
+
+  it("coerces an invalid mode to 'speech'", async () => {
+    const { gateway, deepgram, client } = createStreamGateway();
+
+    await gateway.handleStreamStart(client as never, {
+      meetingId: MEETING_ID,
+      mode: 'karaoke',
+    } as never);
+
+    expect(deepgram.createSession).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: 'speech' }),
+      expect.any(Object),
+    );
   });
 });

@@ -1,5 +1,32 @@
 import { describe, expect, it, vi } from 'vitest';
-import { DeepgramTranscriptAccumulator } from './deepgram-stream.service.js';
+import type { ConfigService } from '@nestjs/config';
+import {
+  DeepgramStreamService,
+  DeepgramTranscriptAccumulator,
+  resolveDeepgramTuning,
+} from './deepgram-stream.service.js';
+
+const { wsInstances } = vi.hoisted(() => ({
+  wsInstances: [] as Array<{ url: string; options: unknown }>,
+}));
+
+vi.mock('ws', () => {
+  class MockWebSocket {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSED = 3;
+    readyState = MockWebSocket.CONNECTING;
+    constructor(url: string, options?: unknown) {
+      wsInstances.push({ url, options });
+    }
+    on(): this {
+      return this;
+    }
+    send(): void {}
+    close(): void {}
+  }
+  return { default: MockWebSocket };
+});
 
 describe('DeepgramTranscriptAccumulator', () => {
   it('emits live interim updates and flushes final utterance on speech_final', () => {
@@ -141,5 +168,76 @@ describe('DeepgramTranscriptAccumulator', () => {
     expect(onUtteranceFinal.mock.calls[0]?.[0]?.sourceText).toBe(
       'And if you think about how people communicate daily,',
     );
+  });
+});
+
+describe('resolveDeepgramTuning (TC-004)', () => {
+  it("uses the speech timing (200/1000) for 'speech'", () => {
+    expect(resolveDeepgramTuning('speech')).toEqual({
+      endpointing: '200',
+      utterance_end_ms: '1000',
+    });
+  });
+
+  it("uses the music timing (500/1500) for 'music'", () => {
+    expect(resolveDeepgramTuning('music')).toEqual({
+      endpointing: '500',
+      utterance_end_ms: '1500',
+    });
+  });
+
+  it('coerces an omitted mode to speech', () => {
+    expect(resolveDeepgramTuning()).toEqual({
+      endpointing: '200',
+      utterance_end_ms: '1000',
+    });
+  });
+});
+
+describe('DeepgramStreamService.createSession (TC-004)', () => {
+  const callbacks = {
+    onInterim: () => {},
+    onUtteranceFinal: () => {},
+    onError: () => {},
+  };
+
+  function makeService(): DeepgramStreamService {
+    const config = {
+      get: (key: string) =>
+        key === 'deepgram.apiKey'
+          ? 'test-key'
+          : key === 'deepgram.model'
+            ? 'nova-3'
+            : undefined,
+    } as unknown as ConfigService;
+    return new DeepgramStreamService(config);
+  }
+
+  function lastRequestUrl(): string {
+    const instance = wsInstances.at(-1);
+    if (!instance) throw new Error('no websocket was constructed');
+    return instance.url;
+  }
+
+  it("wires the speech endpointing (200/1000) into the request URL", () => {
+    wsInstances.length = 0;
+    const session = makeService().createSession({ mode: 'speech' }, callbacks);
+
+    const params = new URL(lastRequestUrl()).searchParams;
+    expect(params.get('endpointing')).toBe('200');
+    expect(params.get('utterance_end_ms')).toBe('1000');
+
+    session.close();
+  });
+
+  it("wires the music endpointing (500/1500) into the request URL", () => {
+    wsInstances.length = 0;
+    const session = makeService().createSession({ mode: 'music' }, callbacks);
+
+    const params = new URL(lastRequestUrl()).searchParams;
+    expect(params.get('endpointing')).toBe('500');
+    expect(params.get('utterance_end_ms')).toBe('1500');
+
+    session.close();
   });
 });

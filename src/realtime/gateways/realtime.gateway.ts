@@ -12,7 +12,7 @@ import type { Server, Socket } from 'socket.io';
 
 import { PrismaService } from '../../database/prisma.service.js';
 import { TranscriptionService } from '../../modules/transcription/transcription.service.js';
-import { TranslationService } from '../../modules/translation/translation.service.js';
+import { TranslationService, type TranslateContext } from '../../modules/translation/translation.service.js';
 import {
   STORAGE_SERVICE,
   type StorageService,
@@ -24,6 +24,7 @@ import type { ProcessingStage } from '../../queue/processing-stage.js';
 import {
   DeepgramStreamService,
   type DeepgramStreamSession,
+  type StreamMode,
 } from '../deepgram-stream.service.js';
 import { splitIntoSubtitleSegments } from '../segment-splitter.js';
 
@@ -46,6 +47,7 @@ interface AudioChunkPayload {
 interface StreamStartPayload {
   meetingId: string;
   baseOffsetMs?: number;
+  mode?: 'speech' | 'music';
 }
 
 interface PcmChunkPayload {
@@ -63,6 +65,8 @@ interface SpeculativeState {
 interface ActiveStreamEntry {
   meetingId: string;
   userId: string;
+  /** Live-caption mode; music tunes Deepgram endpointing and lyric prompts. */
+  mode: StreamMode;
   session: DeepgramStreamSession;
   translateChain: Promise<void>;
   finalizedUtterances: Set<string>;
@@ -107,6 +111,19 @@ export class RealtimeGateway
 
   private room(prefix: 'meeting' | 'video', id: string): string {
     return `${prefix}:${id}`;
+  }
+
+  /**
+   * Lyrics context for music mode; the speech/default path passes only the
+   * rolling previous lines, exactly as before.
+   */
+  private streamTranslateContext(
+    mode: StreamMode,
+    previousLines: string[],
+  ): TranslateContext {
+    return mode === 'music'
+      ? { topicContext: 'Song lyrics / sung vocals', previousLines }
+      : { previousLines };
   }
 
   handleConnection(client: AuthenticatedSocket): void {
@@ -298,10 +315,14 @@ export class RealtimeGateway
 
     await this.closeClientStream(client.id);
 
+    // Only an explicit `'music'` changes behavior; omitted/invalid → speech.
+    const mode: StreamMode = payload.mode === 'music' ? 'music' : 'speech';
+
     const room = this.room('meeting', payload.meetingId);
     const entry: ActiveStreamEntry = {
       meetingId: payload.meetingId,
       userId,
+      mode,
       translateChain: Promise.resolve(),
       session: null as unknown as DeepgramStreamSession,
       finalizedUtterances: new Set<string>(),
@@ -318,6 +339,7 @@ export class RealtimeGateway
       {
         sourceLanguage: meeting.sourceLanguage,
         baseOffsetMs: payload.baseOffsetMs ?? 0,
+        mode,
       },
       {
         onInterim: ({ utteranceId, sourceText, startMs, endMs }) => {
@@ -371,7 +393,10 @@ export class RealtimeGateway
                     });
                   }
                 },
-                { previousLines: entry.recentLines.slice(-CONTEXT_LINES) },
+                this.streamTranslateContext(
+                  entry.mode,
+                  entry.recentLines.slice(-CONTEXT_LINES),
+                ),
               )
               .catch(() => {
                 // Speculative translation failures are silent; final pass handles errors.
@@ -419,7 +444,7 @@ export class RealtimeGateway
                 translatedText: delta,
               });
             },
-            { previousLines },
+            this.streamTranslateContext(entry.mode, previousLines),
           );
 
           entry.translateChain = entry.translateChain

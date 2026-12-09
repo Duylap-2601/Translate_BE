@@ -18,4 +18,25 @@ export class HttpThrottlerGuard extends ThrottlerGuard {
     }
     return super.canActivate(context);
   }
+
+  /**
+   * Limit per account when the request is authenticated (the JWT guard runs
+   * first), falling back to the client IP. An IP-only key let one caller rotate
+   * addresses for unlimited provider spend, while several users behind one NAT
+   * shared a single bucket.
+   */
+  protected async getTracker(req: Record<string, unknown>): Promise<string> {
+    const user = 'user' in req ? req.user : undefined;
+    if (
+      typeof user === 'object' &&
+      user !== null &&
+      'id' in user &&
+      typeof user.id === 'string' &&
+      user.id.length > 0
+    ) {
+      return `user:${user.id}`;
+    }
+    const ip = 'ip' in req ? req.ip : undefined;
+    return `ip:${typeof ip === 'string' && ip.length > 0 ? ip : 'unknown'}`;
+  }
 }

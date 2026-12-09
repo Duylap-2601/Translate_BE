@@ -179,3 +179,127 @@ describe('TranslationService', () => {
     expect(messages[1]!.content).not.toContain('Previous lines');
   });
 });
+
+describe('TranslationService.translateLines (TC-002)', () => {
+  it('preserves exact length and index, passing blank lines through untouched', async () => {
+    const complete = vi.fn().mockResolvedValue('["Xin chào","Thế giới"]');
+    const ai = { complete } as unknown as AiProvider;
+    const service = new TranslationService(ai, makeConfig());
+
+    const result = await service.translateLines(
+      ['Hello', '', '   ', 'World'],
+      'vi',
+      'en',
+    );
+
+    expect(result).toEqual(['Xin chào', '', '', 'Thế giới']);
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
+
+  it('batches more than 25 non-blank lines into multiple provider calls', async () => {
+    const complete = vi.fn(async (messages: Array<{ content: string }>) => {
+      const user = messages[1]!.content;
+      const count = (user.match(/^\d+\. /gm) ?? []).length;
+      return JSON.stringify(Array(count).fill('x'));
+    });
+    const ai = { complete } as unknown as AiProvider;
+    const service = new TranslationService(ai, makeConfig());
+
+    const lines = Array.from({ length: 30 }, (_, i) => `line ${i}`);
+    const result = await service.translateLines(lines, 'vi');
+
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(result).toHaveLength(30);
+    expect(result.every((line) => line === 'x')).toBe(true);
+  });
+
+  it('recovers when the first batch reply has the wrong item count', async () => {
+    const complete = vi
+      .fn()
+      .mockResolvedValueOnce('["only-one"]')
+      .mockResolvedValueOnce('["a","b"]');
+    const ai = { complete } as unknown as AiProvider;
+    const service = new TranslationService(ai, makeConfig());
+
+    const result = await service.translateLines(['one', 'two'], 'vi');
+
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(result).toEqual(['a', 'b']);
+  });
+
+  it('parses a numbered-line retry reply', async () => {
+    const complete = vi
+      .fn()
+      .mockResolvedValueOnce('["only-one"]')
+      .mockResolvedValueOnce('1. a\n2. b');
+    const ai = { complete } as unknown as AiProvider;
+    const service = new TranslationService(ai, makeConfig());
+
+    const result = await service.translateLines(['one', 'two'], 'vi');
+
+    expect(result).toEqual(['a', 'b']);
+  });
+
+  it('pads missing indices with source text and drops extras when the count still mismatches', async () => {
+    const shortAi = {
+      complete: vi.fn().mockResolvedValue('["only-one"]'),
+    } as unknown as AiProvider;
+    const shortService = new TranslationService(shortAi, makeConfig());
+
+    const padded = await shortService.translateLines(
+      ['one', 'two', 'three'],
+      'vi',
+    );
+
+    expect(padded).toEqual(['only-one', 'two', 'three']);
+
+    const longAi = {
+      complete: vi.fn().mockResolvedValue('["a","b","c"]'),
+    } as unknown as AiProvider;
+    const longService = new TranslationService(longAi, makeConfig());
+
+    const dropped = await longService.translateLines(['one'], 'vi');
+
+    expect(dropped).toEqual(['a']);
+  });
+
+  it('applies a lyric-aware prompt in music mode and forwards the title as topic context', async () => {
+    const complete = vi.fn().mockResolvedValue('["x"]');
+    const ai = { complete } as unknown as AiProvider;
+    const service = new TranslationService(ai, makeConfig());
+
+    await service.translateLines(['Anh ơi'], 'vi', 'vi', {
+      mode: 'music',
+      title: 'Biển, Đảo Và Em',
+    });
+
+    const messages = complete.mock.calls[0]?.[0] as Array<{ content: string }>;
+    const system = messages[0]!.content;
+    expect(system).toContain('song lyrics');
+    expect(system).toContain('word-for-word');
+    expect(system).toContain('Biển, Đảo Và Em');
+  });
+
+  it('does not add the lyrics instruction in speech mode', async () => {
+    const complete = vi.fn().mockResolvedValue('["x"]');
+    const ai = { complete } as unknown as AiProvider;
+    const service = new TranslationService(ai, makeConfig());
+
+    await service.translateLines(['Hello'], 'vi', 'en', { mode: 'speech' });
+
+    const messages = complete.mock.calls[0]?.[0] as Array<{ content: string }>;
+    const system = messages[0]!.content;
+    expect(system).not.toContain('song lyrics');
+  });
+
+  it('returns an empty array for no lines without calling the provider', async () => {
+    const complete = vi.fn();
+    const ai = { complete } as unknown as AiProvider;
+    const service = new TranslationService(ai, makeConfig());
+
+    const result = await service.translateLines([], 'vi');
+
+    expect(result).toEqual([]);
+    expect(complete).not.toHaveBeenCalled();
+  });
+});
